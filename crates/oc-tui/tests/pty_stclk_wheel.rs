@@ -3,7 +3,7 @@
 //! The model (`scroll_accel.rs`) is a line-identical port of the ref's
 //! `MacOSScrollAccel`, but the port fed it the tick-quantized store
 //! clock: `store.clock()` only moves on the run loop's tick block
-//! (`app.rs`'s `advance_clock`, >= 100 ms cadence), so a real 20 ms
+//! (`app.rs` `advance_clock`, >= 100 ms cadence), so a real 20 ms
 //! burst of wheel notches reads `dt = 0` (coalesced, base step) or
 //! `dt ~= 100` — the acceleration is INERT. The ref reads
 //! `Date.now()` at wheel dispatch (`ScrollBox.ts:549-550`). The fix
@@ -11,7 +11,7 @@
 //!
 //! FIELD FACE — the dialog option window, not the transcript: the
 //! port's transcript wheel arm maps a notch to the E1 PAGE step
-//! (`app.rs`'s ScrollDown arm routes to `ScrollCommand::PageDown` —
+//! (the `app.rs` `ScrollDown` arm routes to `ScrollCommand::PageDown` —
 //! the G-102 bounded deviation, pinned by the scrollbar-math driver
 //! test), so the ACCELERATED step only lands where the handler
 //! consumes `wheel_step`'s delta directly: the dialog option window
@@ -27,7 +27,7 @@
 //! test BEFORE measuring: an isolated notch moves 1 row with
 //! `scroll.acceleration` on (boot-seeded through
 //! `<XDG_CONFIG_HOME>/opencode-rust/cli.json`, the boot source the
-//! settings snapshot reads) vs 3 rows with it off (the CustomSpeed
+//! settings snapshot reads) vs 3 rows with it off (the `CustomSpeed`
 //! default) — two boots of the same process, the SA-F13 double-boot
 //! shape.
 //!
@@ -37,7 +37,7 @@
 //! a notch; at 50-60 ms it is 1.8-1.6 -> 2; at 100 ms it is 1.3 ->
 //! 1 = no acceleration). The slow run is load-IMMUNE (200 ms pacing
 //! always resets the 150 ms streak -> 1 row a notch). The burst is
-//! paced at 20 ms (multiplier ~4.4 -> 4 rows a notch, R_fast ~ 37:
+//! paced at 20 ms (multiplier ~4.4 -> 4 rows a notch, `R_fast` ~ 37:
 //! a ~3.7x margin over the 2x predicate), which also tolerates
 //! several coalesced gaps (a sub-6 ms dispatch interval returns the
 //! base step without advancing the streak) — roughly five of the
@@ -51,6 +51,8 @@
 
 #[path = "vt_harness.rs"]
 mod vt_harness;
+
+use std::io::Write as _;
 
 use std::time::{Duration, Instant};
 use vt_harness::{pty_lock, run_tui, sandbox_env, FakeLlm, HarnessHandle, LiveHarness, WORDMARK};
@@ -178,7 +180,6 @@ fn wait_top_moves_off(h: &HarnessHandle, from: usize, timeout: Duration) -> Opti
 /// driver thread's stderr is not reliably captured by the runner).
 fn trace_line(text: &str) {
     let path = format!("/tmp/opencode/stclk-wheel-{}.trace", std::process::id());
-    use std::io::Write as _;
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{text}");
     }
@@ -209,7 +210,7 @@ fn wheel_burst(driver: &mut HarnessHandle, count: usize, gap_ms: u64) -> Vec<u64
         std::thread::sleep(Duration::from_millis(gap_ms));
     }
     for pair in marks.windows(2) {
-        gaps.push(pair[1].duration_since(pair[0]).as_millis() as u64);
+        gaps.push(u64::try_from(pair[1].duration_since(pair[0]).as_millis()).unwrap_or(u64::MAX));
     }
     gaps
 }
@@ -226,10 +227,9 @@ fn measured_run(driver: &mut HarnessHandle, gap_ms: u64, slow: bool) -> (usize, 
             let before = top_session(driver).unwrap_or(usize::MAX);
             let started = Instant::now();
             driver.sgr_scroll_down(40, 15);
-            let landed =
-                wait_top_moves_off(driver, before, Duration::from_millis(700));
-            trace_line(&format!("slow notch {notch}: S{before:03} -> {:?}", landed));
-            gaps.push(started.elapsed().as_millis() as u64);
+            let landed = wait_top_moves_off(driver, before, Duration::from_millis(700));
+            trace_line(&format!("slow notch {notch}: S{before:03} -> {landed:?}"));
+            gaps.push(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
             std::thread::sleep(Duration::from_millis(gap_ms));
         }
         gaps
@@ -257,19 +257,24 @@ fn return_to_top(driver: &mut HarnessHandle, floor: usize) -> Result<usize, Stri
         driver.sgr_scroll_up(40, 15);
         std::thread::sleep(Duration::from_millis(SLOW_GAP_MS));
         let landed = wait_top_moves_off(driver, top, Duration::from_millis(700));
-        trace_line(&format!("up-notch {attempt}: S{top:03} -> {:?}", landed));
+        trace_line(&format!("up-notch {attempt}: S{top:03} -> {landed:?}"));
         if landed.is_some_and(|value| value >= top) {
             stuck += 1;
             if stuck >= 2 {
                 trace_line(&format!("return_to_top clamped at S{top:03} (floor {floor})"));
-                if top > floor { return Err(format!("the up-notches clamped at S{top:03}, above the floor S{floor:03}")); }
+                if top > floor {
+                    return Err(format!(
+                        "the up-notches clamped at S{top:03}, above the floor S{floor:03}"
+                    ));
+                }
                 return Ok(top);
             }
         } else {
             stuck = 0;
         }
     }
-    top_session(driver).ok_or_else(|| "the up-notches never returned the window to the top".to_owned())
+    top_session(driver)
+        .ok_or_else(|| "the up-notches never returned the window to the top".to_owned())
 }
 
 /// The measured scenario for ONE boot. `acceleration` is proven
@@ -277,7 +282,7 @@ fn return_to_top(driver: &mut HarnessHandle, floor: usize) -> Result<usize, Stri
 /// `isolated_rows` (1 with acceleration on, 3 off) — a different
 /// count means the boot config patch never reached the model.
 /// `measure` runs the slow/burst arithmetic (the acceleration-ON
-/// leg); the OFF leg stops at the prove (CustomSpeed is
+/// leg); the OFF leg stops at the prove (`CustomSpeed` is
 /// pace-invariant — the predicate is meaningless there).
 fn wheel_scenario(
     driver: &mut HarnessHandle,
@@ -308,11 +313,13 @@ fn wheel_scenario(
     trace_line(&format!("warm-up settled at S{warm:03}"));
     // -- PROVE the setting reached the model: one isolated notch ---
     let proof_before = top_session(driver);
-    trace_line(&format!("prove notch from {:?}", proof_before));
+    trace_line(&format!("prove notch from {proof_before:?}"));
     driver.sgr_scroll_down(40, 15);
-    let proof_after = wait_top_moves_off(driver, proof_before.unwrap_or(usize::MAX), Duration::from_millis(900));
-    trace_line(&format!("prove notch landed at {:?}", proof_after));
-    let proof_step = proof_before.zip(proof_after).map_or(0, |(before, after)| after.saturating_sub(before));
+    let proof_after =
+        wait_top_moves_off(driver, proof_before.unwrap_or(usize::MAX), Duration::from_millis(900));
+    trace_line(&format!("prove notch landed at {proof_after:?}"));
+    let proof_step =
+        proof_before.zip(proof_after).map_or(0, |(before, after)| after.saturating_sub(before));
     if proof_step != isolated_rows {
         return Err(format!(
             "the acceleration setting did not reach the model: an isolated notch moved {proof_step} rows (expected {isolated_rows}) — the boot config patch is vacuous"
@@ -334,11 +341,16 @@ fn wheel_scenario(
     // -- back to the floor, then the burst ---
     let top = return_to_top(driver, floor)?;
     if top != floor {
-        return Err(format!("the up-notches left the window at S{top:03} (expected the floor S{floor:03})"));
+        return Err(format!(
+            "the up-notches left the window at S{top:03} (expected the floor S{floor:03})"
+        ));
     }
     std::thread::sleep(Duration::from_millis(ISOLATED_GAP_MS));
     let (fast_rows, fast_gaps) = measured_run(driver, FAST_GAP_MS, false);
-    trace_line(&format!("fast run: {fast_rows} rows (slow {slow_rows}), ended at top {:?}", top_session(driver)));
+    trace_line(&format!(
+        "fast run: {fast_rows} rows (slow {slow_rows}), ended at top {:?}",
+        top_session(driver)
+    ));
     let gaps = |values: &[u64]| {
         let min = values.iter().copied().min().unwrap_or(0);
         let max = values.iter().copied().max().unwrap_or(0);
@@ -363,7 +375,7 @@ fn wheel_scenario(
 }
 
 /// Boot the app once on the shared PTY (the SA-F13 double-boot shape:
-/// ONE LiveHarness, sequential `run_tui` legs) and drive the scenario.
+/// ONE `LiveHarness`, sequential `run_tui` legs) and drive the scenario.
 /// The wordmark wait is offset-scoped to THIS leg — leg 1's wordmark
 /// bytes are still in the raw mirror, so a whole-stream match would
 /// pass instantly and the dialog chord would race the boot.
@@ -386,7 +398,7 @@ fn boot_leg(
     let outcome = slot_rx
         .recv_timeout(Duration::from_secs(30))
         .expect("driver outcome (the driver thread died without reporting)");
-    let _ = span.join().expect("driver thread");
+    span.join().expect("driver thread");
     outcome
 }
 
@@ -403,11 +415,8 @@ fn pty_stclk_wheel_acceleration_burst_ramps() {
     // source reads this file at `run_with_size`): acceleration ON.
     let app_config = sandbox.join(".config").join("opencode-rust");
     std::fs::create_dir_all(&app_config).expect("app config dir");
-    std::fs::write(
-        app_config.join("cli.json"),
-        r#"{"scroll": {"acceleration": true}}"#,
-    )
-    .expect("cli.json");
+    std::fs::write(app_config.join("cli.json"), r#"{"scroll": {"acceleration": true}}"#)
+        .expect("cli.json");
     let fake = FakeLlm::spawn(vt_harness::standard_sessions());
     fake.arm_session_rows(numbered_session_rows());
     let harness = LiveHarness::attach(80, 30);
@@ -420,11 +429,8 @@ fn pty_stclk_wheel_acceleration_burst_ramps() {
     // the second boot (isolated notch = 3 rows, the CustomSpeed
     // default). Proves the config patch is not vacuous in EITHER
     // direction.
-    std::fs::write(
-        app_config.join("cli.json"),
-        r#"{"scroll": {"acceleration": false}}"#,
-    )
-    .expect("cli.json");
+    std::fs::write(app_config.join("cli.json"), r#"{"scroll": {"acceleration": false}}"#)
+        .expect("cli.json");
     let leg_off = boot_leg(&harness, &fake.url, 3, false);
     drop(harness);
     fake.stop();

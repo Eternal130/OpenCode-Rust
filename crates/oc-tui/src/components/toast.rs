@@ -471,10 +471,8 @@ mod tests {
     #[test]
     fn activate_returns_the_action_and_dismisses() {
         let mut queue = ToastQueue::new();
-        queue.show(
-            ToastOptions { action_label: Some("Open".into()), ..ToastOptions::info("m") },
-            0,
-        );
+        queue
+            .show(ToastOptions { action_label: Some("Open".into()), ..ToastOptions::info("m") }, 0);
         assert_eq!(queue.activate(0).as_deref(), Some("Open"));
         assert!(queue.current().is_none());
     }

@@ -2062,9 +2062,7 @@ impl App {
             // 1489-1490); the expiry POLL keeps the store clock
             // (store.rs's lazy `close_hold` read — it converges to
             // real time at each tick).
-            expires_ms: self
-                .dispatch_now_ms()
-                .saturating_add(crate::store::MOUSE_CLOSE_HOLD_MS),
+            expires_ms: self.dispatch_now_ms().saturating_add(crate::store::MOUSE_CLOSE_HOLD_MS),
         });
     }
 
@@ -14891,7 +14889,7 @@ mod core_interaction_tests {
         app.store.set_dispatch_clock_override(Some(30_000 + crate::keymap::LEADER_TIMEOUT_MS - 1));
         app.press("l");
         assert!(
-            app.store.dialogs().len() > 0,
+            !app.store.dialogs().is_empty(),
             "the 1999 ms chord fires despite the store clock's advance"
         );
         assert_eq!(
@@ -17265,7 +17263,7 @@ fn wheel_acceleration_reads_the_dispatch_clock() {
     app.store.settings_snapshot_set("scroll.acceleration", "true");
     app.store
         .replace_dialog(crate::store::DialogKind::CommandPalette, crate::store::DialogSize::Medium);
-    let window = |app: &App| app.store.top_dialog().map(|entry| entry.select.scroll).unwrap_or(0);
+    let window = |app: &App| app.store.top_dialog().map_or(0, |entry| entry.select.scroll);
     let mut steps = Vec::with_capacity(12);
     let mut now = 10_000u64;
     for index in 0..12 {
@@ -17304,7 +17302,7 @@ fn wheel_acceleration_store_clock_pin_reproduces_the_inert_burst() {
     app.store.settings_snapshot_set("scroll.acceleration", "true");
     app.store
         .replace_dialog(crate::store::DialogKind::CommandPalette, crate::store::DialogSize::Medium);
-    let window = |app: &App| app.store.top_dialog().map(|entry| entry.select.scroll).unwrap_or(0);
+    let window = |app: &App| app.store.top_dialog().map_or(0, |entry| entry.select.scroll);
     // The pin returns the frozen store clock's value for every event
     // (all notches land inside ONE tick on the pre-fix domain).
     app.store.set_dispatch_clock_override(Some(0));
@@ -17332,10 +17330,7 @@ fn leader_chord_boundary_1950_and_2050_on_the_dispatch_clock() {
     app.press("ctrl+x");
     app.store.set_dispatch_clock_override(Some(11_950));
     app.press("l");
-    assert!(
-        app.store.dialogs().len() > 0,
-        "the 1950 ms chord completes (the ref accepts it)"
-    );
+    assert!(!app.store.dialogs().is_empty(), "the 1950 ms chord completes (the ref accepts it)");
     app.store.clear_dialogs();
     // 2050 ms — one tick past the boundary: the chord expired, the
     // tail types into the composer.
@@ -17343,17 +17338,14 @@ fn leader_chord_boundary_1950_and_2050_on_the_dispatch_clock() {
     app.press("ctrl+x");
     app.store.set_dispatch_clock_override(Some(22_050));
     app.press("l");
-    assert!(
-        app.store.dialogs().is_empty(),
-        "the 2050 ms chord expired (the ref rejects it)"
-    );
+    assert!(app.store.dialogs().is_empty(), "the 2050 ms chord expired (the ref rejects it)");
     assert_eq!(app.store.prompt_draft("s1").text, "l", "the tail types into the composer");
 }
 
 /// WP2 (a) RED — the pre-fix behaviour, reproduced through the pin:
-/// the leader lands 100 ms AFTER a tick sample (pin 9_900 at real
-/// 10_000); the tail 1951 ms later in real time lands on the NEXT
-/// fresh tick (pin 11_901 at real 11_951) — the tick-sampled
+/// the leader lands 100 ms AFTER a tick sample (pin `9_900` at real
+/// `10_000`); the tail 1951 ms later in real time lands on the NEXT
+/// fresh tick (pin `11_901` at real `11_951`) — the tick-sampled
 /// interval reads 2001 ms and the 1951 ms chord is REJECTED where
 /// the ref accepts it (the register's (1) impact, both directions).
 #[test]
@@ -17410,10 +17402,10 @@ fn interrupt_arm_boundary_4950_and_5050_on_the_dispatch_clock() {
 }
 
 /// WP2 (b) RED — the pre-fix behaviour, reproduced through the pin:
-/// the first press lands 100 ms AFTER a tick sample (pin 9_900 at
-/// real 10_000 — the arm anchors expires = 9_900 + 5_000); the
+/// the first press lands 100 ms AFTER a tick sample (pin `9_900` at
+/// real `10_000` — the arm anchors expires = `9_900` + `5_000`); the
 /// second press 4950 ms later in real time reads the FRESH tick
-/// (14_950 >= 14_900) — the pair RE-ARMS where the ref fires it.
+/// (`14_950` >= `14_900`) — the pair RE-ARMS where the ref fires it.
 #[test]
 fn interrupt_arm_store_clock_samples_re_arm_a_4950_ms_pair() {
     let mut app = App::new((80, 24));
@@ -17442,9 +17434,9 @@ fn interrupt_arm_store_clock_samples_re_arm_a_4950_ms_pair() {
 }
 
 /// WP2 (c) GREEN — the close-hold arm anchors at the dispatch clock:
-/// with the pin at 10_000 and the store clock 100 ms behind (the
-/// tick lag), the hold expires at 10_000 + 5_000 — never at the
-/// store clock's 9_900 + 5_000 (the pre-fix arm read exactly that
+/// with the pin at `10_000` and the store clock 100 ms behind (the
+/// tick lag), the hold expires at `10_000` + `5_000` — never at the
+/// store clock's `9_900` + `5_000` (the pre-fix arm read exactly that
 /// and shortened the required hold by up to one tick).
 #[test]
 fn close_hold_arm_anchors_the_dispatch_clock() {
@@ -17465,7 +17457,7 @@ fn close_hold_arm_anchors_the_dispatch_clock() {
 
 /// WP2 (c) RED — the pre-fix behaviour, reproduced through the pin:
 /// the arm read the STORE clock's stale sample — wiring the pin to
-/// that sample (real time 10_000, the tick 9_900) anchors the hold
+/// that sample (real time `10_000`, the tick `9_900`) anchors the hold
 /// 100 ms EARLY: the required hold is one tick SHORTER (the
 /// register's (3) impact).
 #[test]
@@ -17487,9 +17479,9 @@ fn close_hold_store_clock_samples_shorten_the_hold() {
 
 /// WP2 (d) GREEN — the toast's pause/resume tracks the REAL elapsed
 /// time through the app's motion arm (the pin): a toast shown at
-/// dispatch 100_000 (1 s), paused at 100_500, resumed at 100_900 —
+/// dispatch `100_000` (1 s), paused at `100_500`, resumed at `100_900` —
 /// the remaining is exactly the real elapsed's complement (500), so
-/// the deadline lands at 101_400 and the tick poll fires it there.
+/// the deadline lands at `101_400` and the tick poll fires it there.
 #[test]
 fn toast_pause_resume_tracks_real_elapsed_on_the_dispatch_clock() {
     let mut app = App::new((80, 24));
@@ -17531,8 +17523,8 @@ fn toast_pause_resume_tracks_real_elapsed_on_the_dispatch_clock() {
 }
 
 /// WP2 (d) RED — the pre-fix behaviour, reproduced through the pin:
-/// the pause sampled the STORE clock's stale tick (pin 100_400 while
-/// the real hover instant is 100_500) — `remaining` reads 600, 100 ms
+/// the pause sampled the STORE clock's stale tick (pin `100_400` while
+/// the real hover instant is `100_500`) — `remaining` reads 600, 100 ms
 /// MORE than the real elapsed's complement, so the resumed toast
 /// lives one tick LONGER (the register's (4) impact).
 #[test]
@@ -17567,10 +17559,7 @@ fn toast_pause_resume_store_clock_samples_extend_the_remaining() {
         "the stale pause sample kept 600 ms (not the real 500): the toast lives one tick longer"
     );
     app.store.toast_advance(101_500);
-    assert!(
-        app.store.toasts().current().is_none(),
-        "the extended deadline fires at 101_500"
-    );
+    assert!(app.store.toasts().current().is_none(), "the extended deadline fires at 101_500");
 }
 
 /// WP2 (e) — the toast's TTL anchors at SHOW with the dispatch clock
@@ -17579,7 +17568,7 @@ fn toast_pause_resume_store_clock_samples_extend_the_remaining() {
 /// show + duration, and the FIRST TICK after show never re-arms it
 /// (the pre-fix port armed `deadline = first_tick + remaining`, so a
 /// toast lived up to one tick longer — a pre-fix tree fails the
-/// 101_000 boundary below, its deadline being 100_200 + 1_000).
+/// `101_000` boundary below, its deadline being `100_200` + `1_000`).
 #[test]
 fn toast_deadline_anchors_at_show() {
     let app = App::new((80, 24));

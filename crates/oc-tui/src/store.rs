@@ -5609,8 +5609,7 @@ impl Store {
             }
         });
         let now_ms = self.dispatch_now_ms();
-        self.toasts
-            .update(|queue| queue.dismiss(now_ms));
+        self.toasts.update(|queue| queue.dismiss(now_ms));
         activation
     }
 

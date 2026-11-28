@@ -75,16 +75,17 @@
 //!   previous state's copy toast (5 s TTL) must clear before this
 //!   state's burst"), `realchain_v21g.rs`'s `nt` notice-live /
 //!   notice-cleared states;
-//! * the tab close-hold arm — NO realchain state exists (the ✕ press
-//!   + 5 s hold is pinned at unit level only: app.rs's close-hold
-//!   test + this wave's `close_hold_arm_anchors_the_dispatch_clock`
-//!   legs).
+//! * the tab close-hold arm — NO realchain state exists (the ✕
+//!   press + 5 s hold is pinned at unit level only: app.rs's
+//!   close-hold test + this wave's
+//!   `close_hold_arm_anchors_the_dispatch_clock` legs).
 
 #![allow(
     clippy::doc_markdown,
     clippy::items_after_statements,
     clippy::manual_assert,
-    clippy::similar_names
+    clippy::similar_names,
+    clippy::too_many_lines
 )]
 
 #[path = "realchain_harness.rs"]
@@ -299,9 +300,7 @@ fn screen_rows(tui: &TuiProcess) -> Vec<String> {
 /// the palette's column extent; the option rows share the title's
 /// left padding cell on both ends).
 fn palette_column(rows: &[String]) -> usize {
-    rows.iter()
-        .find_map(|row| row.find("Commands"))
-        .unwrap_or(0)
+    rows.iter().find_map(|row| row.find("Commands")).unwrap_or(0)
 }
 
 /// One row's PALETTE segment (cropped past the dialog's left edge,
@@ -316,9 +315,8 @@ fn row_signature(row: &str, x: usize) -> String {
 /// non-contiguously and lose to the longest run).
 fn changed_band(before: &[String], after: &[String]) -> Option<(usize, usize)> {
     let height = before.len().min(after.len());
-    let changed: Vec<usize> = (0..height)
-        .filter(|&row| before[row].trim() != after[row].trim())
-        .collect();
+    let changed: Vec<usize> =
+        (0..height).filter(|&row| before[row].trim() != after[row].trim()).collect();
     let mut best: Option<(usize, usize)> = None;
     let mut start = 0;
     for index in 0..=changed.len() {
@@ -342,7 +340,13 @@ fn band_top_text(rows: &[String], band: (usize, usize), x: usize) -> String {
 }
 
 /// Wait until the band's top-row signature moves off `from` (bounded).
-fn wait_band_top_moves(tui: &TuiProcess, band: (usize, usize), x: usize, from: &str, ms: u64) -> String {
+fn wait_band_top_moves(
+    tui: &TuiProcess,
+    band: (usize, usize),
+    x: usize,
+    from: &str,
+    ms: u64,
+) -> String {
     let deadline = Instant::now() + Duration::from_millis(ms);
     loop {
         std::thread::sleep(Duration::from_millis(40));
