@@ -2433,48 +2433,52 @@ pub fn normalization_names() -> Vec<String> {
 /// renders as `/tmp/opencode/t9w1...-geom160ref` until `onSizeChange`
 /// corrects it) and the single-char `…` variant
 /// (`t9w1…-geom160ref`, the geom160-home0-path-ellipsis-unreexpanded
-/// shape). Around each ellipsis a head is grown backward against the
-/// root's PREFIX and a tail forward against the root's SUFFIX; a
-/// genuine truncation carries a meaningful head (≥4), a non-empty
-/// tail, and at least one hidden middle char, and the span is replaced
-/// with the full root (the `sandbox-roots` substitution then fires).
-/// `true` when any replacement landed.
+/// shape). The HEAD is the longest row-suffix before the ellipsis
+/// that equals the root's PREFIX; the TAIL is the longest row-prefix
+/// after it that equals the root's SUFFIX; a genuine truncation
+/// carries a meaningful head (≥4), a non-empty tail, and at least one
+/// hidden middle char — the span is replaced with the full root (the
+/// `sandbox-roots` substitution then fires). `true` when any
+/// replacement landed.
 fn reexpand_midtag_ellipsis(row: &mut String, roots: &[&str]) -> bool {
     let mut fired = false;
     for root in roots {
         if root.len() < 12 {
             continue;
         }
-        let root_bytes = root.as_bytes();
         let mut search_from = 0usize;
         while let Some(at) = find_ellipsis(&row[search_from..]).map(|rel| search_from + rel) {
-            let row_bytes = row.as_bytes();
             // Both ellipsis forms are three bytes wide on the wire:
             // ASCII `...` and the UTF-8 encoding of `…` (U+2026).
-            let width = 3;
-            // Grow the head: the largest h with row[at-h..at] == root[..h].
+            const WIDTH: usize = 3;
+            let row_len = row.len();
+            // The head: the largest k with row[at-k..at] == root[..k]
+            // (a suffix of the row's pre-ellipsis bytes that is a
+            // prefix of the root).
             let mut head = 0usize;
-            while at > head
-                && head < root_bytes.len()
-                && row_bytes[at - head - 1] == root_bytes[head]
-            {
-                head += 1;
+            for k in (1..=at.min(root.len())).rev() {
+                if &row[at - k..at] == &root[..k] {
+                    head = k;
+                    break;
+                }
             }
-            // Grow the tail: the largest t with
-            // row[at+3..at+3+t] == root[root.len()-t..].
+            // The tail: the largest t with row[at+3..at+3+t] ==
+            // root[root.len()-t..] (a prefix of the row's
+            // post-ellipsis bytes that is a suffix of the root).
             let mut tail = 0usize;
-            while at + width + tail < row_bytes.len()
-                && tail < root_bytes.len()
-                && row_bytes[at + width + tail] == root_bytes[root_bytes.len() - tail - 1]
-            {
-                tail += 1;
+            let rest = row_len.saturating_sub(at + WIDTH);
+            for t in (1..=rest.min(root.len())).rev() {
+                if &row[at + WIDTH..at + WIDTH + t] == &root[root.len() - t..] {
+                    tail = t;
+                    break;
+                }
             }
-            if head >= 4 && tail >= 1 && head + tail < root_bytes.len() {
-                *row = format!("{}{}{}", &row[..at - head], root, &row[at + width + tail..]);
+            if head >= 4 && tail >= 1 && head + tail < root.len() {
+                *row = format!("{}{}{}", &row[..at - head], root, &row[at + WIDTH + tail..]);
                 fired = true;
                 search_from = at - head + root.len();
             } else {
-                search_from = at + width;
+                search_from = at + WIDTH;
             }
         }
     }

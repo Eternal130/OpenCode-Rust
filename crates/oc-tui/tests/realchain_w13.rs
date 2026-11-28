@@ -1144,19 +1144,21 @@ fn w13x_corpus_layout() {
 fn g599_ellipsis_path_reexpand_both_forms() {
     let root = "/tmp/opencode/t9w1-123456-geom160ref";
     let roots = [root];
-    // The ASCII form (phase A).
+    // The ASCII form (phase A). normalize_grid appends one trailing
+    // newline per row; the root-padding collapse squeezes the double
+    // spaces around the substituted root.
     let ascii = normalize_grid(
         "/tmp/opencode/t9w1...-geom160ref/project  shift+tab agents  ctrl+p commands",
         &roots,
     );
-    assert_eq!(ascii, "__ROOT__/project shift+tab agents ctrl+p commands");
+    assert_eq!(ascii, "__ROOT__/project shift+tab agents ctrl+p commands\n");
     // The single-char `…` mid-tag form.
     let unicode = normalize_grid(
         "/tmp/opencode/t9w1…-geom160ref/project  shift+tab agents  ctrl+p commands",
         &roots,
     );
-    assert_eq!(unicode, "__ROOT__/project shift+tab agents ctrl+p commands");
+    assert_eq!(unicode, "__ROOT__/project shift+tab agents ctrl+p commands\n");
     // A bare `...` that is not a root truncation stays verbatim.
     let bare = normalize_grid("text... more", &roots);
-    assert_eq!(bare, "text... more");
+    assert_eq!(bare, "text... more\n");
 }
