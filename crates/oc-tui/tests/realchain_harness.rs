@@ -2454,7 +2454,7 @@ fn reexpand_midtag_ellipsis(row: &mut String, roots: &[&str]) -> bool {
             let width = 3;
             // Grow the head: the largest h with row[at-h..at] == root[..h].
             let mut head = 0usize;
-            while at >= head + 1
+            while at > head
                 && head < root_bytes.len()
                 && row_bytes[at - head - 1] == root_bytes[head]
             {
@@ -2934,9 +2934,7 @@ pub fn export_grid_diff(scenario: &str, state: &str, ref_grid: &str, rust_grid: 
         let note = format!("attached grids: {base}.ref-grid.txt / {base}.rust-grid.txt\n");
         let _ = std::fs::write(
             dir.join(format!("{base}.txt")),
-            std::fs::read_to_string(dir.join(format!("{base}.txt")))
-                .unwrap_or_default()
-                + &note,
+            std::fs::read_to_string(dir.join(format!("{base}.txt"))).unwrap_or_default() + &note,
         );
     }
     divergences.len()

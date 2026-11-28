@@ -479,10 +479,7 @@ fn s3_palette_grid_pair() {
         rust_mounted && ref_mounted,
         "S3 RED (rig): palette mount rust={rust_mounted} ref={ref_mounted}"
     );
-    assert!(
-        ref_echo,
-        "S3 RED (ref-side rig sanity): the ref search row never echoed the filter"
-    );
+    assert!(ref_echo, "S3 RED (ref-side rig sanity): the ref search row never echoed the filter");
     assert!(
         rust_dot && ref_dot,
         "S3 RED: selection dot never settled rust={rust_dot} ref={ref_dot}"
@@ -702,10 +699,7 @@ fn s6_hot_reload_palette_grid_pair() {
         rust_mounted && ref_mounted,
         "S6 RED (rig): palette mount rust={rust_mounted} ref={ref_mounted}"
     );
-    assert!(
-        ref_echo,
-        "S6 RED (ref-side rig sanity): the ref search row never echoed the filter"
-    );
+    assert!(ref_echo, "S6 RED (ref-side rig sanity): the ref search row never echoed the filter");
     // Ref-side sanity only (W12/2.2#12): a ref palette that never
     // listed the hot-added model is a rig break. The rust-side
     // listing (the retired G-437 pin) rides the exported diff.
@@ -1489,8 +1483,16 @@ fn geom_probe(tag: &str, scenario: &str, cols: u16, rows: u16) {
             scenario,
             "home0-statusline-order",
             &[
-                ("ref statusline row (agent · model · Replay Anthropic order)", 1, statusline_rows(&h0_ref)),
-                ("rust statusline row (agent · model · Replay Anthropic order)", 1, statusline_rows(&h0_rust)),
+                (
+                    "ref statusline row (agent · model · Replay Anthropic order)",
+                    1,
+                    statusline_rows(&h0_ref),
+                ),
+                (
+                    "rust statusline row (agent · model · Replay Anthropic order)",
+                    1,
+                    statusline_rows(&h0_rust),
+                ),
             ],
             None,
         );
@@ -1566,8 +1568,16 @@ fn geom_probe(tag: &str, scenario: &str, cols: u16, rows: u16) {
             scenario,
             "home-statusline-order",
             &[
-                ("ref statusline row (agent · model · Replay Anthropic order)", 1, statusline_rows(&a_ref)),
-                ("rust statusline row (agent · model · Replay Anthropic order)", 1, statusline_rows(&a_rust)),
+                (
+                    "ref statusline row (agent · model · Replay Anthropic order)",
+                    1,
+                    statusline_rows(&a_ref),
+                ),
+                (
+                    "rust statusline row (agent · model · Replay Anthropic order)",
+                    1,
+                    statusline_rows(&a_rust),
+                ),
             ],
             None,
         );

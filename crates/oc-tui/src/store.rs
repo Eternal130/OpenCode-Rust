@@ -14737,13 +14737,8 @@ impl Store {
                 // G-598 P1 — the merge keeps an OPEN local assistant's
                 // parts (`prefer_fresher_local` → `merge_open_assistant`);
                 // the local-only rows append below.
-                let local = self
-                    .messages
-                    .get()
-                    .by_session
-                    .get(&session_id)
-                    .cloned()
-                    .unwrap_or_default();
+                let local =
+                    self.messages.get().by_session.get(&session_id).cloned().unwrap_or_default();
                 let merged = prefer_fresher_local(messages, &local, true);
                 // G-598 H3 — trace the merge OUTCOME (a part vanishing
                 // from the local rows is the blanking signature; the raw
@@ -16462,7 +16457,7 @@ fn open_assistant(message: &Message) -> bool {
 /// a fetched copy: tool parts by id, text/reasoning parts by their
 /// ordinal within the kind (the port's positional part semantics —
 /// G-423's findLast targeting).
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum PartSlot<'a> {
     Tool(&'a str),
     Text(usize),
@@ -16517,16 +16512,17 @@ fn part_advances_over(candidate: &Part, reference: &Part) -> bool {
 /// hydration authority, vector 2). The envelope comes from the copy
 /// with the later completion stamps; a tie keeps the live copy.
 fn merge_open_assistant(local: &Message, fetched: &Message) -> Message {
-    let (Message::Assistant { parts: local_parts, .. }, Message::Assistant { parts: fetched_parts, .. }) =
-        (local, fetched)
+    let (
+        Message::Assistant { parts: local_parts, .. },
+        Message::Assistant { parts: fetched_parts, .. },
+    ) = (local, fetched)
     else {
         return fetched.clone();
     };
     // (1) A fetched superset wins as a whole.
     let superset = local_parts.iter().enumerate().all(|(index, part)| {
-        find_part_slot(fetched_parts, part_slot(local_parts, index)).is_some_and(|other| {
-            !part_advances_over(part, &fetched_parts[other])
-        })
+        find_part_slot(fetched_parts, part_slot(local_parts, index))
+            .is_some_and(|other| !part_advances_over(part, &fetched_parts[other]))
     });
     if superset {
         return fetched.clone();
@@ -16556,8 +16552,7 @@ fn merge_open_assistant(local: &Message, fetched: &Message) -> Message {
     // (3) Envelope: the copy with the later completion stamps (the
     // completed page's finish/tokens land whole); a tie keeps the
     // live copy.
-    let mut merged =
-        if local_is_fresher(fetched, local) { fetched.clone() } else { local.clone() };
+    let mut merged = if local_is_fresher(fetched, local) { fetched.clone() } else { local.clone() };
     if let Message::Assistant { parts: slot, .. } = &mut merged {
         *slot = parts;
     }
@@ -16900,9 +16895,8 @@ fn with_existing_tool_part(
     else {
         return;
     };
-    let Some(target) = parts
-        .iter()
-        .position(|part| matches!(part, Part::Tool { id, .. } if id == part_id))
+    let Some(target) =
+        parts.iter().position(|part| matches!(part, Part::Tool { id, .. } if id == part_id))
     else {
         return;
     };
@@ -17667,12 +17661,20 @@ mod tests {
                 parts: vec![
                     Part::Text {
                         text: "Hello".into(),
-                        time: PartTime { created: Some(1000), completed: Some(199), streamed: None },
+                        time: PartTime {
+                            created: Some(1000),
+                            completed: Some(199),
+                            streamed: None,
+                        },
                     },
                     Part::Tool {
                         id: "t1".into(),
                         name: "bash".into(),
-                        time: PartTime { created: Some(1000), completed: Some(199), streamed: None },
+                        time: PartTime {
+                            created: Some(1000),
+                            completed: Some(199),
+                            streamed: None,
+                        },
                         state: ToolState {
                             status: ToolStatus::Completed,
                             output: Some("done".into()),
@@ -17775,10 +17777,13 @@ mod tests {
             panic!("assistant kept");
         };
         assert_eq!(parts.len(), 2, "the settled text AND the local tool part (vector 3)");
-        assert_eq!(parts[0], Part::Text {
-            text: "Hello".into(),
-            time: PartTime { created: Some(1000), completed: Some(199), streamed: None },
-        });
+        assert_eq!(
+            parts[0],
+            Part::Text {
+                text: "Hello".into(),
+                time: PartTime { created: Some(1000), completed: Some(199), streamed: None },
+            }
+        );
         let Part::Tool { name, state, .. } = &parts[1] else { panic!("tool part kept") };
         assert_eq!(name, "bash");
         assert_eq!(state.status, ToolStatus::Streaming, "the local in-flight tool state stands");

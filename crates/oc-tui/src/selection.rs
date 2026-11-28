@@ -38,9 +38,45 @@ pub fn behavior_for_click_count(count: u32) -> SelectionBehavior {
     }
 }
 
+/// G-601 — the ref's `default_word_boundaries` (opentui 0.5.14
+/// `text-buffer-view.zig:65-83`), the nineteen codepoints
+/// `selectWord`'s boundary CLASS walks over: NO hyphen, slash or
+/// dot (its own doc: "`/` is not a boundary"), so hyphenated
+/// identifiers, paths and host-paths select WHOLE, and a space or
+/// punctuation run is selectable in its own right ("space and tab
+/// runs are selectable instead of mapping to an adjacent word",
+/// `:60-64`). Selection does not split on CJK/ASCII transitions.
+const WORD_BOUNDARIES: [char; 19] = [
+    ' ', '\t', '\'', '"', '│', '`', '|', ':', ';', ',', '(', ')', '[', ']', '{', '}', '<', '>', '$',
+];
+
+/// G-601 — `isWordBoundary` (text-buffer-view.zig:1072-1074): the
+/// boundary class of a grapheme's first codepoint.
+fn is_word_boundary(ch: char) -> bool {
+    WORD_BOUNDARIES.contains(&ch)
+}
+
+/// G-601 — the boundary class of the grapheme owning cell `x`: a
+/// wide-cluster CONTINUATION cell belongs to the preceding grapheme
+/// (never a boundary of its own) — walk back to the owner.
+fn cell_is_boundary(row: &[crate::render::Cell], x: usize) -> bool {
+    let mut at = x;
+    while row.get(at).is_some_and(|cell| cell.ch == crate::render::CONTINUATION) {
+        if at == 0 {
+            // A malformed row-leading continuation: no owner.
+            return false;
+        }
+        at -= 1;
+    }
+    row.get(at).is_some_and(|cell| is_word_boundary(cell.ch))
+}
+
 /// `isWordCodepoint` (utf8.zig:270-272 via editor.rs:1387): ASCII
-/// word bytes AND CJK word codepoints — the `selectWord` boundary
-/// rule the endpoints extend over.
+/// word bytes AND CJK word codepoints — the EDITOR's word-MOTION
+/// rule (`selectWord`'s boundary-class rule lives in
+/// [`is_word_boundary`] above; the old code wrongly used this one
+/// for selection — G-601).
+#[allow(dead_code)] // G-601: word_at no longer consults it; kept for the editor-motion parity readers
 fn is_word_codepoint(ch: char) -> bool {
     if (ch as u32) <= 0x7F {
         return ch.is_ascii_lowercase()
@@ -57,22 +93,35 @@ fn row_extent(row: &[crate::render::Cell]) -> usize {
     row.iter().rposition(|cell| cell.ch != ' ').map_or(0, |at| at + 1)
 }
 
-/// The word span (exclusive end) around column `x` on row `y`, when
-/// the cell lands on a word codepoint — `selectWord`'s both-direction
-/// walk (`get_prev_word_boundary`/`get_next_word_boundary`,
-/// edit-buffer.zig:804-946). Blank cells select nothing.
+/// G-601 — `selectWord` (text-buffer-view.zig:902-926) as the port's
+/// cell model walks it: the press cell's CLASS (boundary vs
+/// non-boundary, [`is_word_boundary`] over the grapheme's first
+/// codepoint) decides the run — extend both directions while the
+/// neighbouring grapheme carries the SAME class; a boundary-class
+/// press takes the contiguous boundary run (spaces, tabs, quotes,
+/// brackets … mixed — "space and tab runs are selectable instead of
+/// mapping to an adjacent word"), and a word-class press takes the
+/// whole word run (hyphens, slashes and dots are NOT boundaries:
+/// hyphenated identifiers, paths and host-paths select WHOLE).
+/// A wide grapheme's CONTINUATION cells belong to the preceding
+/// grapheme and never form a boundary of their own.
+/// `None` only when the press is past the row's text extent (the
+/// ref's newline / end-of-buffer null).
 fn word_at(frame: &Frame, x: usize, y: usize) -> Option<(usize, usize)> {
     let row = frame.cells.get(y)?;
     let x = x.min(row.len().saturating_sub(1));
-    if !row.get(x).is_some_and(|cell| is_word_codepoint(cell.ch)) {
+    let extent = row_extent(row);
+    if x >= extent {
         return None;
     }
+    let expect_boundary = cell_is_boundary(row, x);
+    let same_class = |at: usize| cell_is_boundary(row, at) == expect_boundary;
     let mut start = x;
-    while start > 0 && row.get(start - 1).is_some_and(|cell| is_word_codepoint(cell.ch)) {
+    while start > 0 && same_class(start - 1) {
         start -= 1;
     }
     let mut end = x + 1;
-    while row.get(end).is_some_and(|cell| is_word_codepoint(cell.ch)) {
+    while end < extent && same_class(end) {
         end += 1;
     }
     Some((start, end))
@@ -368,7 +417,14 @@ pub fn selected_text_resolved(frame: &Frame, resolved: &ResolvedSelection) -> St
         let mut text = String::new();
         for x in start..end {
             let ch = row.get(x).map_or(' ', |cell| cell.ch);
-            text.push(ch);
+            // G-601 — a wide grapheme's CONTINUATION cells belong to
+            // the preceding grapheme: the lead cell already carries
+            // the character, the continuation contributes nothing to
+            // the copied payload (the ref's char-range copy emits the
+            // wide grapheme exactly once).
+            if ch != crate::render::CONTINUATION {
+                text.push(ch);
+            }
         }
         lines.push(text.trim_end().to_owned());
     }
@@ -657,14 +713,166 @@ mod tests {
         assert_eq!(selected_text_resolved(&frame, &resolved), "let a = 1;\n  let b = 2;");
     }
 
-    /// A double-click on a blank cell selects nothing (selectWord at
-    /// a non-word codepoint).
+    /// G-601 FLIP — a double-click on a BOUNDARY-class cell now
+    /// selects that cell's boundary RUN (the ref's `selectWord`:
+    /// "space and tab runs are selectable instead of mapping to an
+    /// adjacent word", text-buffer-view.zig:60-64). The old test
+    /// pinned the port's `None`-on-non-word behavior; the press at
+    /// the `;` (col 9, a boundary codepoint) takes the `;` run — the
+    /// row's `1` (col 8) is word class, and col 10 is past the
+    /// extent.
     #[test]
-    fn word_selection_on_blank_selects_nothing() {
+    fn word_selection_on_a_boundary_cell_takes_the_boundary_run() {
         let frame = frame_of(&["let a = 1;"]);
         let mut selection = ScreenSelection::default();
         selection.press(9, 0, 2);
-        assert_eq!(selection.release(Some(&frame)), None);
+        let resolved = selection.release(Some(&frame)).expect("the boundary run");
+        assert_eq!(selected_text_resolved(&frame, &resolved), ";");
+    }
+
+    /// G-601 — the ref's `selectWord` boundary-CLASS rule pins, item
+    /// by item against opentui 0.5.14 `text-buffer-view.zig:65-83`'s
+    /// `default_word_boundaries` (NO hyphen, slash or dot — its own
+    /// doc: "`/` is not a boundary"): the press cell's CLASS decides
+    /// the run.
+    #[test]
+    fn g601_word_boundary_set_pinned_item_by_item() {
+        // The nineteen codepoints of default_word_boundaries, in
+        // order (text-buffer-view.zig:65-83).
+        assert_eq!(
+            WORD_BOUNDARIES.to_vec(),
+            vec![
+                ' ', '\t', '\'', '"', '│', '`', '|', ':', ';', ',', '(', ')', '[', ']', '{', '}',
+                '<', '>', '$'
+            ]
+        );
+        // Everything else is word (non-boundary) class — including
+        // the hyphen, the slash, the dot and every letter/digit/CJK.
+        for ch in ['a', 'Z', '0', '_', '-', '/', '.', '#', '一', 'é', '你'] {
+            assert!(!is_word_boundary(ch), "{ch:?} must not be a boundary");
+        }
+    }
+
+    /// G-601 — a hyphenated identifier / path / host-path selects
+    /// WHOLE (no `-`, `/`, `.` boundary); a scheme URL splits at the
+    /// `:` (the ref's own boundary — both ends identical).
+    #[test]
+    fn g601_hyphenated_path_and_url_select_whole() {
+        let select = |row: &str, x: usize| -> String {
+            let frame = frame_of(&[row]);
+            let mut selection = ScreenSelection::default();
+            selection.press(x, 0, 2);
+            let resolved = selection.release(Some(&frame)).expect("the word selection");
+            selected_text_resolved(&frame, &resolved)
+        };
+        // The stw11-wordselect anchor row: the press inside REALCHAIN
+        // takes the WHOLE hyphenated token (19 cells, the ref's b×19).
+        assert_eq!(select("     REALCHAIN-REPLAY-OK", 8), "REALCHAIN-REPLAY-OK");
+        // A path and a host-path select whole.
+        assert_eq!(
+            select("/tmp/opencode/t9w1-geom160/project", 10),
+            "/tmp/opencode/t9w1-geom160/project"
+        );
+        assert_eq!(select("example.com/a.b", 4), "example.com/a.b");
+        // The scheme `:` IS a boundary: the press on the scheme takes
+        // the scheme; the press on the host takes `//host/path`.
+        assert_eq!(select("https://example.com/a.b", 2), "https");
+        assert_eq!(select("https://example.com/a.b", 9), "//example.com/a.b");
+    }
+
+    /// G-601 — a boundary-class press selects the contiguous run of
+    /// boundary-class characters in its own right ("space and tab
+    /// runs are selectable instead of mapping to an adjacent word" —
+    /// spaces, punctuation, mixed). The SPAN is asserted as the rect
+    /// (the extracted text trims each row's tail, so an all-space
+    /// run's text extracts empty — the span is the face).
+    #[test]
+    fn g601_boundary_runs_select_in_their_own_right() {
+        let run = |row: &str, x: usize| -> Option<SelectionRect> {
+            let frame = frame_of(&[row]);
+            let mut selection = ScreenSelection::default();
+            selection.press(x, 0, 2);
+            selection.release(Some(&frame)).map(|resolved| resolved.rect)
+        };
+        // A punctuation run with its flanking spaces (press mid-run):
+        // cols 1..12 are all boundary class.
+        assert_eq!(
+            run("a ;;;,,,::: b", 4),
+            Some(SelectionRect { x: 1, y: 0, width: 11, height: 1 })
+        );
+        // A space run inside the text (cols 2..5).
+        assert_eq!(run("aa   bb", 4), Some(SelectionRect { x: 2, y: 0, width: 3, height: 1 }));
+        // A single space between words selects the space.
+        assert_eq!(run("let a = 1;", 3), Some(SelectionRect { x: 3, y: 0, width: 1, height: 1 }));
+        // The boundary run stops at the extent (trailing blanks are
+        // the row's padding, not text): "a ;;  " — the run is
+        // cols 1..4 (the flanking space + ";;").
+        assert_eq!(run("a ;;  ", 3), Some(SelectionRect { x: 1, y: 0, width: 3, height: 1 }));
+        // The extracted text of a boundary run (the row-tail trim
+        // drops the run's trailing space).
+        let frame = frame_of(&["a ;;;,,,::: b"]);
+        let mut selection = ScreenSelection::default();
+        selection.press(4, 0, 2);
+        let resolved = selection.release(Some(&frame)).expect("the boundary run");
+        assert_eq!(selected_text_resolved(&frame, &resolved), " ;;;,,,:::");
+    }
+
+    /// G-601 — a press past the row's text extent selects nothing
+    /// (the ref's newline / end-of-buffer null).
+    #[test]
+    fn g601_press_past_the_extent_selects_nothing() {
+        let frame = frame_of(&["hi  "]);
+        let mut selection = ScreenSelection::default();
+        selection.press(3, 0, 2);
+        assert_eq!(selection.release(Some(&frame)), None, "past the extent");
+    }
+
+    /// G-601 — non-ASCII letters are word class; a CJK + ASCII mix
+    /// selects the whole mixed run (selection does not split on the
+    /// CJK/ASCII transition — text-buffer-view.zig:60-64).
+    #[test]
+    fn g601_non_ascii_and_cjk_mixed_runs_select_whole() {
+        let select = |row: &str, x: usize| -> String {
+            let frame = frame_of(&[row]);
+            let mut selection = ScreenSelection::default();
+            selection.press(x, 0, 2);
+            let resolved = selection.release(Some(&frame)).expect("the word selection");
+            selected_text_resolved(&frame, &resolved)
+        };
+        assert_eq!(select("café über", 2), "café");
+        assert_eq!(select("word汉字mix", 3), "word汉字mix");
+        assert_eq!(select("word汉字mix", 6), "word汉字mix");
+    }
+
+    /// G-601 — a wide grapheme's CONTINUATION cells belong to the
+    /// preceding grapheme: the press on a continuation cell selects
+    /// through the owning grapheme, and a run walking right extends
+    /// through a continuation into the grapheme it completes.
+    #[test]
+    fn g601_wide_grapheme_continuation_cells_belong_to_the_owner() {
+        let mut row: Vec<crate::render::Cell> = "AB"
+            .chars()
+            .map(|ch| crate::render::Cell { ch, ..crate::render::Cell::default() })
+            .collect();
+        row.push(crate::render::Cell { ch: '你', ..crate::render::Cell::default() });
+        row.push(crate::render::Cell {
+            ch: crate::render::CONTINUATION,
+            ..crate::render::Cell::default()
+        });
+        row.push(crate::render::Cell { ch: 'C', ..crate::render::Cell::default() });
+        let frame = Frame { cells: vec![row], width: 5, height: 1, clusters: None };
+        // The press ON the continuation cell: the owning grapheme's
+        // class (non-boundary) — the whole mixed run.
+        let mut selection = ScreenSelection::default();
+        selection.press(3, 0, 2);
+        let resolved = selection.release(Some(&frame)).expect("the continuation press");
+        assert_eq!(selected_text_resolved(&frame, &resolved), "AB你C");
+        // The press right of the wide grapheme walks back through the
+        // continuation cell into the owning grapheme.
+        let mut selection = ScreenSelection::default();
+        selection.press(4, 0, 2);
+        let resolved = selection.release(Some(&frame)).expect("the right-of press");
+        assert_eq!(selected_text_resolved(&frame, &resolved), "AB你C");
     }
 
     #[test]
