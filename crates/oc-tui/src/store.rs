@@ -18662,11 +18662,14 @@ mod tests {
             "rotated in"
         );
         // The rotated toast runs its own (default 5 s) countdown,
-        // armed on the next tick after the rotation.
+        // ANCHORED at the rotation instant (G-603(5): the ref's
+        // `dismiss` → `start(next.duration)` reads the clock again —
+        // the deadline is the rotation tick 1_059_990 + 5_000, never
+        // re-armed at a later tick).
         store.toast_advance(1_059_991);
-        store.toast_advance(1_064_990);
+        store.toast_advance(1_064_989);
         assert!(store.toasts().current().is_some(), "inside the 5 s default duration");
-        store.toast_advance(1_064_991);
+        store.toast_advance(1_064_990);
         assert!(store.toasts().current().is_none(), "expired and the queue drained");
     }
 
