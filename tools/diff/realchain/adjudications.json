@@ -68,7 +68,7 @@
         ]
       },
       "classification": "framework-diff",
-      "justification": "Mid-window footer spinner cells (⬝/■ fill phase) differ at the capture instant: both ends animate independently and the mid-stream captures are not frame-locked — a capture-time race, not content. Settled grids are EXACT. Shape narrowed (review C-2) to the spinner glyph runs on the interrupt footer row (a run of >=2 ⬝/■ glyphs AND the footer anchor text), not the shared footer text alone.",
+      "justification": "Mid-window footer spinner cells (⬝/■ fill phase) differ at the capture instant: both ends animate independently and the mid-stream captures are not frame-locked — a capture-time race, not content. Settled grids are EXACT. Shape narrowed (review C-2) to the spinner glyph runs on the interrupt footer row (a run of >=2 ⬝/■ glyphs AND the footer anchor text), not the shared footer text alone. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): transience SUPPORTED — the p1-busy / p2-mid captures sit inside the streaming windows by design (realchain_pair.rs:793-824, 836-868), the settled siblings p1-settled / p2-settled export EXACT, and the same-side dumps differ stamp to stamp in exactly the spinner rows.",
       "g_ref": "none (W12 first-run, timing)",
       "adjudicated_by": "w12 lane",
       "adjudicated_at": "2026-11-18",
@@ -85,7 +85,7 @@
         ]
       },
       "classification": "framework-diff",
-      "justification": "Mid-stream PARTIAL-prefix phase (review-fix round find): the mid-window capture lands at a different streamed-token offset on each end (same gateway schedule, jittered render clocks) — the partial needle prefix differs by a few chars at the capture instant. Settled grids are EXACT. Same capture-time-race family as w12-midstream-spinner-phase.",
+      "justification": "Mid-stream PARTIAL-prefix phase (review-fix round find): the mid-window capture lands at a different streamed-token offset on each end (same gateway schedule, jittered render clocks) — the partial needle prefix differs by a few chars at the capture instant. Settled grids are EXACT. Same capture-time-race family as w12-midstream-spinner-phase. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): transience SUPPORTED (a streaming frame; p2-settled EXACT) with a MECHANISM CORRECTION: the offset jitter on disk is REF-side only — the ref dumps alternate REALCHAIN / REALCHAIN-RE across stamps while the rust offset is constant at REALCHAIN-RE; \"jittered render clocks on each end\" overstated it.",
       "g_ref": "none (W12 first-run, timing)",
       "adjudicated_by": "w12 lane",
       "adjudicated_at": "2026-11-18",
@@ -122,7 +122,7 @@
         ]
       },
       "classification": "framework-diff",
-      "justification": "Load-sensitive plugin MCP settle race (controller adjudication 2026-11-18): under concurrent battery load the rust side's second plugin MCP registers after the settle capture; rerun in isolation shows divergences:0. Historical family: multiple retry-green occurrences since W7 (registered observation in progress.md). Direction-specific — a flipped direction (rust=2/ref=1) would surface as unadjudicated for fresh adjudication.",
+      "justification": "Load-sensitive plugin MCP settle race (controller adjudication 2026-11-18): under concurrent battery load the rust side's second plugin MCP registers after the settle capture; rerun in isolation shows divergences:0. Historical family: multiple retry-green occurrences since W7 (registered observation in progress.md). Direction-specific — a flipped direction (rust=2/ref=1) would surface as unadjudicated for fresh adjudication. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): CANNOT TELL — the claimed load-only divergence left no artifact on disk: the state is EXACT and all ~130 dumps per side are byte-identical; the label is uncontradicted but unevidenced. If it recurs, capture the frames before re-registering.",
       "g_ref": "t9_7 flake observation (2026-11-17)",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-18",
@@ -156,7 +156,7 @@
         ]
       },
       "classification": "framework-diff",
-      "justification": "G-449 fixed (W13): both ends now carry the model constant 'New session' as the untitled tab title; the residual p1-busy/p2-mid line-1 divergence is the spinner GLYPH phase at capture (⠋/⠧/⠸) — the same capture-phase artifact family as w12-midstream-spinner-phase.",
+      "justification": "G-449 fixed (W13): both ends now carry the model constant 'New session' as the untitled tab title; the residual p1-busy/p2-mid line-1 divergence is the spinner GLYPH phase at capture (⠋/⠧/⠸) — the same capture-phase artifact family as w12-midstream-spinner-phase. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): transience SUPPORTED — the same evidence class (p1-busy inside the 4 s TTFT window; p1-settled EXACT; the glyph varies per stamp on both sides).",
       "g_ref": "G-449 residual",
       "adjudicated_by": "W13 lane",
       "adjudicated_at": "2026-11-18",
@@ -176,7 +176,7 @@
         ]
       },
       "classification": "framework-diff",
-      "justification": "Load-sensitive palette paint race (controller adjudication 2026-11-18): under the full concurrent battery the rust palette rows (selection dot line / View-all footer) paint after the capture instant; isolated rerun shows divergences:0. Same family as t9-7-plugin-mcp-settle-race. Direction-specific (ref has rows, rust blank); a flipped shape would surface unadjudicated.",
+      "justification": "Load-sensitive palette paint race (controller adjudication 2026-11-18): under the full concurrent battery the rust palette rows (selection dot line / View-all footer) paint after the capture instant; isolated rerun shows divergences:0. Same family as t9-7-plugin-mcp-settle-race. Direction-specific (ref has rows, rust blank); a flipped shape would surface unadjudicated. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): CANNOT TELL on disk (EXACT; 153 byte-identical dumps per side) — and the claimed \"rust rows paint after the capture instant\" is most likely the VACUOUS s3 mount gate of DIVERGENCES G-600 (a raw-stream scan that let the filter be typed before the palette was up), fixed by lane stw13 with a parsed-grid mount gate and a filter-echo gate; retire if unobserved once stw13 has merged.",
       "g_ref": "S3 CI-slower-runner lesson (W9 era) + this incident",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-18",
@@ -298,7 +298,7 @@
           "Build · claude-opus-4-7 Replay Anthropic"
         ]
       },
-      "justification": "ADJUDICATED (controller 2026-11-24): capture-phase transient — at the SAME tree (61404143) the isolated rerun exports EXACT while the full-battery export paints the rust footer model/replay row on the composer border row mid-capture. Load-dependent footer paint ordering, no settled-state face (isolated reruns EXACT). Same mid-capture placement family as w13-perm-once-dialog-midstream. Re-triage if a settled-state divergence ever appears."
+      "justification": "ADJUDICATED (controller 2026-11-24): capture-phase transient — at the SAME tree (61404143) the isolated rerun exports EXACT while the full-battery export paints the rust footer model/replay row on the composer border row mid-capture. Load-dependent footer paint ordering, no settled-state face (isolated reruns EXACT). Same mid-capture placement family as w13-perm-once-dialog-midstream. Re-triage if a settled-state divergence ever appears. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): MECHANISM CORRECTION: the mid-paint face on disk is REF-side — the ref footer row 24 is empty in the dumps t9-pair-geom160-home0-ref-1795441689 / -1795466677 (1213 B / 1145 B) while the stable dumps carry \"Build · claude-opus-4-7 Replay Anthropic\"; the rust series has one md5. STALE since lane stw13 (the geom capture waits for the settled phase) — retire at the next registry cleanup if still unobserved."
     },
     {
       "classification": "framework-diff",
@@ -327,7 +327,7 @@
         ]
       },
       "classification": "framework-diff",
-      "justification": "ADJUDICATED (controller 2026-11-24): same mid-capture footer paint-ordering family as geom160-home0-footer-midstream (sibling state) — under 5-crate load the rust footer model/replay row paints on the composer border row during capture; the isolated rerun at the SAME tree (cd699c8f) exports EXACT (43.290s, report ts 1795508690). No settled-state face. Re-triage if a settled-state divergence appears.",
+      "justification": "ADJUDICATED (controller 2026-11-24): same mid-capture footer paint-ordering family as geom160-home0-footer-midstream (sibling state) — under 5-crate load the rust footer model/replay row paints on the composer border row during capture; the isolated rerun at the SAME tree (cd699c8f) exports EXACT (43.290s, report ts 1795508690). No settled-state face. Re-triage if a settled-state divergence appears. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): MECHANISM CORRECTION: the mid-paint face on disk is REF-side — the ref footer row 24 is empty in the dumps t9-pair-geom160-home0-ref-1795441689 / -1795466677 (1213 B / 1145 B) while the stable dumps carry \"Build · claude-opus-4-7 Replay Anthropic\"; the rust series has one md5. STALE since lane stw13 (the geom capture waits for the settled phase) — retire at the next registry cleanup if still unobserved.",
       "g_ref": "va14 closing-gate export 2026-11-24",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-24"
@@ -711,7 +711,7 @@
         ]
       },
       "classification": "framework-diff",
-      "justification": "ADJUDICATED (controller 2026-11-25): mid-capture timing artifact — first export (quiescence []) caught the statusline/footer pre-settle after the G-481 rewrite; targeted re-run of geom160_wide_pair is EXACT at settle (oc-tui .test-logs, lane tag va18-verify, 1/1 PASS 42.9s). Lines: boot paint-order (statusline row) + footer root/spacing normalization asymmetry. Re-open as a real gap only if the shape reproduces at settled quiescence.",
+      "justification": "ADJUDICATED (controller 2026-11-25): mid-capture timing artifact — first export (quiescence []) caught the statusline/footer pre-settle after the G-481 rewrite; targeted re-run of geom160_wide_pair is EXACT at settle (oc-tui .test-logs, lane tag va18-verify, 1/1 PASS 42.9s). Lines: boot paint-order (statusline row) + footer root/spacing normalization asymmetry. Re-open as a real gap only if the shape reproduces at settled quiescence. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): transience supported by the dated dump variance (the 11-23 / 11-24 G-481-rewrite window); the state and its statusline-order sibling export EXACT.",
       "g_ref": "timing capture (G-481 rewrite aftermath)",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-25"
@@ -871,7 +871,7 @@
         ]
       },
       "classification": "framework-diff",
-      "justification": "ADJUDICATED (controller 2026-11-25): capture skew across the 1s duration-unit boundary — first export (post-va20 battery re-export) showed ref __MS__ vs rust __SECS__; targeted re-run of w13_perm_always_pair is EXACT at settle (13.6s PASS, tree d718f00a). Re-open as a real gap only if the shape reproduces at settled quiescence.",
+      "justification": "ADJUDICATED (controller 2026-11-25): capture skew across the 1s duration-unit boundary — first export (post-va20 battery re-export) showed ref __MS__ vs rust __SECS__; targeted re-run of w13_perm_always_pair is EXACT at settle (13.6s PASS, tree d718f00a). Re-open as a real gap only if the shape reproduces at settled quiescence. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): CANNOT TELL — the divergent export was overwritten (only the newest export per state is kept) and no dump series shows the claimed 1 s duration-unit flip; the state is EXACT today. The shape is the over-broad timing family (any row carrying a timing token) — lane hr599 narrows it to a timing-only shape.",
       "g_ref": "timing capture (duration unit boundary)",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-25"
@@ -903,7 +903,7 @@
         ]
       },
       "classification": "framework-diff",
-      "justification": "ADJUDICATED (controller 2026-11-26): capture skew across the 1s duration-unit boundary — the post-va21 merge-gate export showed ref __MS__ vs rust __SECS__ on the settled footer; targeted re-run of w13_perm_once_pair at c9411950 is TRY2 PASS 13.663s (retry-passes, same signature as w13-perm-always-timing). Re-open as a real gap only if the shape reproduces at settled quiescence."
+      "justification": "ADJUDICATED (controller 2026-11-26): capture skew across the 1s duration-unit boundary — the post-va21 merge-gate export showed ref __MS__ vs rust __SECS__ on the settled footer; targeted re-run of w13_perm_once_pair at c9411950 is TRY2 PASS 13.663s (retry-passes, same signature as w13-perm-always-timing). Re-open as a real gap only if the shape reproduces at settled quiescence. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): CANNOT TELL — the divergent export was overwritten (only the newest export per state is kept) and no dump series shows the claimed 1 s duration-unit flip; the state is EXACT today. The shape is the over-broad timing family (any row carrying a timing token) — lane hr599 narrows it to a timing-only shape."
     },
     {
       "id": "v21b-tabs-model-values-g515",
@@ -942,7 +942,7 @@
         ]
       },
       "classification": "framework-diff",
-      "justification": "ADJUDICATED (controller 2026-11-26): capture skew across the 1s duration-unit boundary on the rejected-settled footer (the merge-va21d gate export showed the ref __MS__/__TOKS__ mid-flight token vs the port's settled units) — the same 1s-boundary skew family as w13-perm-always-timing/w13-perm-once-timing; targeted re-run of w13_perm_reject_pair at 9f3c22bf is TRY1 PASS 18.889s (re-run exports EXACT). Re-open as a real gap only if the shape reproduces at settled quiescence."
+      "justification": "ADJUDICATED (controller 2026-11-26): capture skew across the 1s duration-unit boundary on the rejected-settled footer (the merge-va21d gate export showed the ref __MS__/__TOKS__ mid-flight token vs the port's settled units) — the same 1s-boundary skew family as w13-perm-always-timing/w13-perm-once-timing; targeted re-run of w13_perm_reject_pair at 9f3c22bf is TRY1 PASS 18.889s (re-run exports EXACT). Re-open as a real gap only if the shape reproduces at settled quiescence. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): CANNOT TELL — the divergent export was overwritten (only the newest export per state is kept) and no dump series shows the claimed 1 s duration-unit flip; the state is EXACT today. The shape is the over-broad timing family (any row carrying a timing token) — lane hr599 narrows it to a timing-only shape."
     },
     {
       "id": "v21f-anchor-first-round",
@@ -1048,7 +1048,7 @@
         ]
       },
       "classification": "framework-diff",
-      "justification": "ADJUDICATED (controller 2026-11-28): capture skew across the 1s duration-unit boundary — the first va22a merge-gate export (13:44, under the 4-way gate load) showed ref __SECS__ vs rust __MS__ on the statusline (line 28), while the same product code exported EXACT at 13:23 (the lane's gate) and at 14:13:42 (the re-run gate, tree 19ba351e). Same signature as w13-perm-always-timing / w13-perm-once-timing. Re-open as a real gap only if the shape reproduces at settled quiescence."
+      "justification": "ADJUDICATED (controller 2026-11-28): capture skew across the 1s duration-unit boundary — the first va22a merge-gate export (13:44, under the 4-way gate load) showed ref __SECS__ vs rust __MS__ on the statusline (line 28), while the same product code exported EXACT at 13:23 (the lane's gate) and at 14:13:42 (the re-run gate, tree 19ba351e). Same signature as w13-perm-always-timing / w13-perm-once-timing. Re-open as a real gap only if the shape reproduces at settled quiescence. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): CANNOT TELL — the divergent export was overwritten (only the newest export per state is kept) and no dump series shows the claimed 1 s duration-unit flip; the state is EXACT today. The shape is the over-broad timing family (any row carrying a timing token) — lane hr599 narrows it to a timing-only shape."
     },
     {
       "id": "v21h-rs-g489-g490-residuals",
