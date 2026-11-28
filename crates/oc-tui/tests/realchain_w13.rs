@@ -38,10 +38,11 @@
 mod realchain_harness;
 
 use realchain_harness::{
-    default_pace, dump_grid, export_grid_diff, export_survey, http_get, http_post, lane_lock,
-    normalize_grid, plugin_lane_skip_reason, ref_lane_skip_reason, ref_service_stop, ref_stage,
-    ref_tui_spawn, sandbox, service_start, service_stop, stage_plugins, worktree_dir, Gateway,
-    LaneGuard, ManagedServer, RefStage, Sandbox, TuiProcess, WORDMARK,
+    capture_settled_pair, default_pace, dump_grid, export_grid_diff, export_survey, http_get,
+    http_post, lane_lock, normalize_grid, plugin_lane_skip_reason, ref_lane_skip_reason,
+    ref_service_stop, ref_stage, ref_tui_spawn, sandbox, service_start, service_stop,
+    stage_plugins, worktree_dir, Gateway, LaneGuard, ManagedServer, RefStage, Sandbox, TuiProcess,
+    WORDMARK,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -444,24 +445,54 @@ fn w13_perm_once_pair() {
     let dialog_rust = rig.normalize(&rig.rust_tui.screen_text());
     dump_grid("w13-po-dialog-ref", &dialog_ref);
     dump_grid("w13-po-dialog-rust", &dialog_rust);
+    // G-598 H2 — the export lands BEFORE the assert (evidence first);
+    // the ask-1 dialog is the scenario's rig precondition, asserted on
+    // BOTH ends like the boot gate.
+    export_grid_diff("w13-perm-once", "dialog", &dialog_ref, &dialog_rust);
     assert!(
         rust_ask && ref_ask,
         "PERM-once RED: ask dialog rust={rust_ask} ref={ref_ask}; rust screen:\n{}",
         rig.rust_tui.screen_text()
     );
-    export_grid_diff("w13-perm-once", "dialog", &dialog_ref, &dialog_rust);
     // "Allow once" is the default selection — plain Enter.
     rig.write_both(b"\r");
     // slowF: the tool-output and confirm waits run CONCURRENTLY on both
     // ends (they were serial two-liners before).
+    // G-598 H1 (the W12 routing): the RUST leg of every wait below is
+    // a TIMING-ONLY drive gate — its verdict is never asserted; every
+    // rust-side content verdict rides an export (the ask2 grid below:
+    // a blank transcript = un-adjudicated rows = controller red).
+    // The asserted gate is the ask-2 wait — the server only asks for
+    // the edit turn after the tool result is in, so ask 2 landing
+    // proves the turn advanced.
     let (rust_out, ref_out) =
         wait_screen_both(&rig.rust_tui, &rig.ref_tui, "test result: ok", 30, 45);
     // Second ask: the edit turn.
     let (rust_ask2, ref_ask2) = wait_dialog(&rig, 40);
+    // G-598 H1 — the NEW ask2 state: the transcript behind the edit
+    // ask (turn-0's output must be up on the rust end — the G-598
+    // blanking was exactly its absence) plus the dialog itself.
+    let ask2_ref = rig.normalize(&rig.ref_tui.screen_text());
+    let ask2_rust = rig.normalize(&rig.rust_tui.screen_text());
+    dump_grid("w13-po-ask2-ref", &ask2_ref);
+    dump_grid("w13-po-ask2-rust", &ask2_rust);
+    export_grid_diff("w13-perm-once", "ask2", &ask2_ref, &ask2_rust);
+    export_survey(
+        "w13-perm-once",
+        "ask2-rust-needles",
+        &[
+            ("rust turn-0 output rendered (ref=1)", 1, u64::from(rust_out)),
+            ("rust ask-2 dialog landed (ref=1)", 1, u64::from(rust_ask2)),
+        ],
+        Some(&ask2_rust),
+    );
     assert!(
-        rust_out && ref_out && rust_ask2 && ref_ask2,
-        "PERM-once RED: turn-0 output rust={rust_out} ref={ref_out}; edit ask \
-         rust={rust_ask2} ref={ref_ask2}"
+        ref_out && ref_ask2,
+        "PERM-once RED (ref-side rig sanity): turn-0 output ref={ref_out}, edit ask \
+         ref={ref_ask2}; rust drive gates rust={rust_out}/{rust_ask2}; ref screen:\n{}\
+         rust screen:\n{}",
+        rig.ref_tui.screen_text(),
+        rig.rust_tui.screen_text()
     );
     rig.write_both(b"\r");
     let (rust_done, ref_done) =
@@ -477,13 +508,27 @@ fn w13_perm_once_pair() {
     let ref_readme =
         std::fs::read_to_string(rig.refbox.project.join("README.md")).unwrap_or_default();
     drop(rig);
-    assert!(rust_done && ref_done, "PERM-once RED: confirm rust={rust_done} ref={ref_done}");
+    // G-598 H1 (the W12 routing): the rust CONFIRM verdict rides the
+    // settled exports (a missing confirm row = un-adjudicated rows);
+    // the exports land BEFORE the ref-side sanity assert so a red
+    // still carries its evidence.
+    export_grid_diff("w13-perm-once", "settled", &ref_grid, &rust_grid);
+    export_survey(
+        "w13-perm-once",
+        "settled-rust-needles",
+        &[("rust CONFIRM row rendered (ref=1)", 1, u64::from(rust_done))],
+        Some(&rust_grid),
+    );
+    assert!(
+        ref_done,
+        "PERM-once RED (ref-side rig sanity): confirm ref={ref_done}; rust drive gate \
+         rust={rust_done}; ref screen:\n{ref_grid}rust screen:\n{rust_grid}"
+    );
     assert_eq!(
         (rust_readme.as_str(), ref_readme.as_str()),
         (README_AFTER, README_AFTER),
         "PERM-once RED: the once-allowed edit must land on both ends"
     );
-    export_grid_diff("w13-perm-once", "settled", &ref_grid, &rust_grid);
 }
 
 /// B-always — "Always allow" persists the grant: the same-action
@@ -501,12 +546,40 @@ fn w13_perm_always_pair() {
     // left/h + right/l (not tab), so drive the shift with right-arrow —
     // both engines move once → always.
     rig.write_both(b"\x1b[C\r");
+    // G-598 H1 (the W12 routing, same as w13_perm_once_pair): the
+    // RUST leg of every wait below is a TIMING-ONLY drive gate — its
+    // verdict is never asserted; every rust-side content verdict
+    // rides an export (the ask2 grid below). The asserted gate is
+    // the ask-2 wait — the server only asks for the edit turn after
+    // the tool result is in.
     let (rust_out, ref_out) =
         wait_screen_both(&rig.rust_tui, &rig.ref_tui, "test result: ok", 30, 45);
-    assert!(rust_out && ref_out, "PERM-always RED: turn-0 output rust={rust_out} ref={ref_out}");
     // The edit ask is a DIFFERENT action — always again.
     let (rust_ask2, ref_ask2) = wait_dialog(&rig, 40);
-    assert!(rust_ask2 && ref_ask2, "PERM-always RED: edit ask rust={rust_ask2} ref={ref_ask2}");
+    // G-598 H1 — the ask2 state: the transcript behind the edit ask
+    // (turn-0's output must be up on the rust end) plus the dialog.
+    let ask2_ref = rig.normalize(&rig.ref_tui.screen_text());
+    let ask2_rust = rig.normalize(&rig.rust_tui.screen_text());
+    dump_grid("w13-pa-ask2-ref", &ask2_ref);
+    dump_grid("w13-pa-ask2-rust", &ask2_rust);
+    export_grid_diff("w13-perm-always", "ask2", &ask2_ref, &ask2_rust);
+    export_survey(
+        "w13-perm-always",
+        "ask2-rust-needles",
+        &[
+            ("rust turn-0 output rendered (ref=1)", 1, u64::from(rust_out)),
+            ("rust ask-2 dialog landed (ref=1)", 1, u64::from(rust_ask2)),
+        ],
+        Some(&ask2_rust),
+    );
+    assert!(
+        ref_out && ref_ask2,
+        "PERM-always RED (ref-side rig sanity): turn-0 output ref={ref_out}, edit ask \
+         ref={ref_ask2}; rust drive gates rust={rust_out}/{rust_ask2}; ref screen:\n{}\
+         rust screen:\n{}",
+        rig.ref_tui.screen_text(),
+        rig.rust_tui.screen_text()
+    );
     rig.write_both(b"\x1b[C\r");
     let (rust_done, ref_done) =
         wait_screen_both(&rig.rust_tui, &rig.ref_tui, CONFIRM_NEEDLE, 40, 60);
@@ -517,8 +590,20 @@ fn w13_perm_always_pair() {
     let ref_grid = rig.normalize(&rig.ref_tui.screen_text());
     let rust_grid = rig.normalize(&rig.rust_tui.screen_text());
     drop(rig);
-    assert!(rust_done && ref_done, "PERM-always RED: confirm rust={rust_done} ref={ref_done}");
+    // G-598 H1: the rust CONFIRM verdict rides the settled exports;
+    // the exports land BEFORE the ref-side sanity assert.
     export_grid_diff("w13-perm-always", "settled", &ref_grid, &rust_grid);
+    export_survey(
+        "w13-perm-always",
+        "settled-rust-needles",
+        &[("rust CONFIRM row rendered (ref=1)", 1, u64::from(rust_done))],
+        Some(&rust_grid),
+    );
+    assert!(
+        ref_done,
+        "PERM-always RED (ref-side rig sanity): confirm ref={ref_done}; rust drive gate \
+         rust={rust_done}; ref screen:\n{ref_grid}rust screen:\n{rust_grid}"
+    );
 }
 
 /// B-reject — "Reject" denies the tool call: the rejected row replaces
@@ -547,14 +632,36 @@ fn w13_perm_reject_pair() {
     // turn's meta row ends with the "· interrupted" token (the
     // w13-perm-reject settled grid on BOTH ends — the export is
     // EXACT), which lands when the reject processing completes.
-    let _ = wait_screen_both(&rig.rust_tui, &rig.ref_tui, "· interrupted", 20, 30);
-    settle(1);
-    let ref_grid = rig.normalize(&rig.ref_tui.screen_text());
-    let rust_grid = rig.normalize(&rig.rust_tui.screen_text());
+    // G-599(i) — keep the needle wait, SPLIT the verdicts (ref
+    // asserted, the rust leg exported via the survey below), and
+    // capture with the pair-concurrent settled capture instead of the
+    // blind settle(1): the port paints in ≥100 ms passes, so one
+    // settle beat assumed one paint pass; capture_settled_pair is a
+    // 60 ms poll with a 2.5 s stability window and a 10 s cap
+    // (realchain_harness.rs).
+    let (rust_interrupted, ref_interrupted) =
+        wait_screen_both(&rig.rust_tui, &rig.ref_tui, "· interrupted", 20, 30);
+    let (ref_raw, rust_raw) = capture_settled_pair(&rig.ref_tui, &rig.rust_tui);
+    let ref_grid = rig.normalize(&ref_raw);
+    let rust_grid = rig.normalize(&rust_raw);
     dump_grid("w13-pr-reject-ref", &ref_grid);
     dump_grid("w13-pr-reject-rust", &rust_grid);
     drop(rig);
+    // G-599(i): the exports land BEFORE the ref-side sanity assert;
+    // the rust leg's needle verdict rides the survey (attach the
+    // violating screen in-band).
     export_grid_diff("w13-perm-reject", "rejected", &ref_grid, &rust_grid);
+    export_survey(
+        "w13-perm-reject",
+        "rejected-rust-needles",
+        &[("rust rejected meta row (ref=1)", 1, u64::from(rust_interrupted))],
+        Some(&rust_grid),
+    );
+    assert!(
+        ref_interrupted,
+        "PERM-reject RED (ref-side rig sanity): the rejected meta row never landed on the \
+         ref; rust drive gate={rust_interrupted}; ref screen:\n{ref_raw}rust screen:\n{rust_raw}"
+    );
 }
 
 // ===========================================================================
@@ -786,11 +893,17 @@ fn g_scenario(suffix: &str, prompt: &str) {
     // Session" — s2's needle family) lands in the tab strip right
     // after. The empty seed's error face carries the same meta row
     // (the w13-g-empty settled grid). A 1 s paint floor follows both.
-    let _ = wait_screen_both(&rust_tui, &ref_tui, "Build · claude-opus-4-7 ·", 20, 30);
-    let _ = wait_both(&rust_tui, &ref_tui, b"Sandbox Replay Session", 0, 20, 0, 30);
-    settle(1);
-    let ref_grid = normalize(&ref_tui.screen_text());
-    let rust_grid = normalize(&rust_tui.screen_text());
+    // G-599(i) — keep the needle wait, SPLIT the verdicts (ref
+    // asserted, the rust legs exported via the survey below), and
+    // capture with the pair-concurrent settled capture instead of the
+    // blind settle(1) (same rework as the w13-perm-reject site).
+    let (rust_meta, ref_meta) =
+        wait_screen_both(&rust_tui, &ref_tui, "Build · claude-opus-4-7 ·", 20, 30);
+    let (rust_title, ref_title) =
+        wait_both(&rust_tui, &ref_tui, b"Sandbox Replay Session", 0, 20, 0, 30);
+    let (ref_raw, rust_raw) = capture_settled_pair(&ref_tui, &rust_tui);
+    let ref_grid = normalize(&ref_raw);
+    let rust_grid = normalize(&rust_raw);
     dump_grid(&format!("w13-g-{suffix}-ref"), &ref_grid);
     dump_grid(&format!("w13-g-{suffix}-rust"), &rust_grid);
     let stats = gateway.stats();
@@ -801,7 +914,24 @@ fn g_scenario(suffix: &str, prompt: &str) {
     drop(gateway);
     drop(lane);
     eprintln!("G-{suffix} gateway stats: {stats}");
+    // G-599(i): the exports land BEFORE the ref-side sanity assert;
+    // the rust legs' needle verdicts ride the survey.
     export_grid_diff(&format!("w13-g-{suffix}"), "settled", &ref_grid, &rust_grid);
+    export_survey(
+        &format!("w13-g-{suffix}"),
+        "settled-rust-needles",
+        &[
+            ("rust assistant meta row (ref=1)", 1, u64::from(rust_meta)),
+            ("rust session title row (ref=1)", 1, u64::from(rust_title)),
+        ],
+        Some(&rust_grid),
+    );
+    assert!(
+        ref_meta && ref_title,
+        "G-{suffix} RED (ref-side rig sanity): meta row ref={ref_meta}, title ref={ref_title}; \
+         rust drive gates rust={rust_meta}/{rust_title}; ref screen:\n{ref_raw}rust \
+         screen:\n{rust_raw}"
+    );
 }
 
 #[test]
@@ -999,4 +1129,36 @@ fn w13x_corpus_layout() {
             dir.display()
         );
     }
+}
+
+/// G-599(ii) — the normalizer's ellipsis re-expansion covers BOTH
+/// single mid-tag forms of the sandbox root: the ASCII `...` form
+/// (the ref's phase-A native truncation — `locationWidth` starts at
+/// the terminal width, `prompt/index.tsx:1621`, so the location label
+/// truncates to head + `...` + tail on the first render) and the
+/// single-char `…` variant (the geom160-home0-path-ellipsis-
+/// unreexpanded shape). Both must re-expand to the full root so the
+/// `sandbox-roots` substitution fires (a phase-A frame that slips
+/// past the capture retry still compares equal on the path face).
+#[test]
+fn g599_ellipsis_path_reexpand_both_forms() {
+    let root = "/tmp/opencode/t9w1-123456-geom160ref";
+    let roots = [root];
+    // The ASCII form (phase A). normalize_grid appends one trailing
+    // newline per row; the root-padding collapse squeezes the double
+    // spaces around the substituted root.
+    let ascii = normalize_grid(
+        "/tmp/opencode/t9w1...-geom160ref/project  shift+tab agents  ctrl+p commands",
+        &roots,
+    );
+    assert_eq!(ascii, "__ROOT__/project shift+tab agents ctrl+p commands\n");
+    // The single-char `…` mid-tag form.
+    let unicode = normalize_grid(
+        "/tmp/opencode/t9w1…-geom160ref/project  shift+tab agents  ctrl+p commands",
+        &roots,
+    );
+    assert_eq!(unicode, "__ROOT__/project shift+tab agents ctrl+p commands\n");
+    // A bare `...` that is not a root truncation stays verbatim.
+    let bare = normalize_grid("text... more", &roots);
+    assert_eq!(bare, "text... more\n");
 }

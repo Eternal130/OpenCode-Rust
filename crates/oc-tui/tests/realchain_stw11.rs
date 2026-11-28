@@ -56,8 +56,8 @@ mod realchain_harness;
 
 use realchain_harness::{
     default_pace, dump_grid, export_grid_diff, lane_lock, normalize_grid, ref_lane_skip_reason,
-    ref_service_stop, ref_stage, ref_tui_spawn, sandbox, service_start, service_stop, Gateway,
-    LaneGuard, RefStage, Sandbox, TuiProcess, WORDMARK,
+    ref_service_stop, ref_stage, ref_tui_spawn, sandbox, service_start, service_stop, worktree_dir,
+    Gateway, LaneGuard, RefStage, Sandbox, TuiProcess, WORDMARK,
 };
 use std::time::{Duration, Instant};
 
@@ -123,6 +123,59 @@ fn stw11_rig(tag: &str) -> Stw11Rig {
     let stage = ref_stage(&refbox);
     // Defensive pre-clean: a previous run's ref daemon on this
     // sandbox's fixed port would wedge its own `ensure`.
+    ref_service_stop(&refbox, &stage);
+    let server = service_start(&rust);
+    let _ = server.url;
+    let rust_tui = TuiProcess::spawn(&rust, COLS, ROWS);
+    let ref_tui = ref_tui_spawn(&refbox, &stage, COLS, ROWS);
+    Stw11Rig { _lane: lane, _gateway: gateway, rust, refbox, stage, rust_tui, ref_tui }
+}
+
+/// The G-601 payload seed (the w13 seed SSE shape): six token rows —
+/// a path, a URL, a punctuation run, a space run, a non-ASCII word
+/// and a CJK + ASCII mix. Written to `.test-logs` at test start and
+/// served by the gateway's `--seed-reply` arm (a fresh request
+/// digest → miss → the seed body); the recorded cassettes land in
+/// `.test-logs/stw13-g601-corpus` — no corpus file under `tools/` is
+/// touched (outside this lane's write scope).
+const G601_SEED: &str = r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_g601_seed","type":"message","role":"assistant","model":"claude-opus-4-7","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":32,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"G601-PATH /tmp/opencode/t9w1-geom160/project\nG601-URL https://example.com/a.b\nG601-PUNCT ;;;,,,:::(((\nG601-SPACE aa   bb\nG601-ACCENT café über\nG601-CJK word汉字mix"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":32,"output_tokens":6}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+
+/// The G-601 anchor rig: the stw11 twin with the PAYLAN-seeded
+/// gateway (the reply carries the six G-601 token rows).
+fn g601_rig() -> Stw11Rig {
+    let lane = lane_lock();
+    let logs = worktree_dir(".test-logs");
+    std::fs::create_dir_all(&logs).expect("test logs dir");
+    let seed_path = logs.join("stw13-g601-seed.txt");
+    std::fs::write(&seed_path, G601_SEED).expect("write the G-601 payload seed");
+    let record_dir = logs.join("stw13-g601-corpus");
+    std::fs::create_dir_all(&record_dir).expect("record dir");
+    let title_seed = worktree_dir("tools/diff/realchain/seeds/title-sse.txt");
+    let gateway =
+        Gateway::spawn_payload_seeded("stw13g6", Some(&record_dir), &seed_path, &title_seed);
+    let rust = sandbox("stw13g6", gateway.port);
+    let refbox = sandbox("stw13g6ref", gateway.port);
+    rust.write_config(&[], "replay/claude-opus-4-7");
+    refbox.write_ref_config(&[], "replay/claude-opus-4-7");
+    let stage = ref_stage(&refbox);
     ref_service_stop(&refbox, &stage);
     let server = service_start(&rust);
     let _ = server.url;
@@ -380,4 +433,98 @@ fn stw11_doubleclick_word_select_pair() {
     // the rig's proof the burst double-clicked and the release
     // resolved the word selection over selectable text).
     assert!(ref_toast, "STW11 RED (ref-side sanity): the ref copy toast never painted");
+}
+
+/// G-601's anchor states — the word-boundary rule's five faces (plus
+/// the URL): the reply carries a PATH token, a URL, a punctuation
+/// run, a space run, a non-ASCII word and a CJK + ASCII mix; each
+/// state double-clicks ITS token on each end (the same one-burst
+/// double-click as stw11-wordselect) and exports the grid + the
+/// per-cell style-class map of the token's row. The G-601 rule (the
+/// ref's `selectWord` boundary-CLASS rule, opentui 0.5.14
+/// text-buffer-view.zig:65-83/902-926): the press cell's class
+/// decides the run — hyphen/slash/dot are NOT boundaries (a path or
+/// host-path selects WHOLE; the URL's scheme `:` IS a boundary —
+/// the ref's own rule, both ends identical), and a boundary-class
+/// press takes the contiguous boundary run (space and punctuation
+/// runs select in their own right).
+#[test]
+fn stw13_g601_word_boundary_pair() {
+    skip_without_ref_lane!();
+    let mut rig = g601_rig();
+    boot_both(&mut rig);
+    let rust_from = rig.rust_tui.raw_len();
+    let ref_from = rig.ref_tui.raw_len();
+    rig.write_both(b"g601\r");
+    // The payload's first token row settles the reply on both ends
+    // (each state's needle below finds its own row on each end).
+    let (rust_replied, ref_replied) =
+        wait_both(&rig.rust_tui, &rig.ref_tui, b"G601-PATH", rust_from, 30, ref_from, 60);
+    // (state, the token needle, the press offset) —
+    // `word_select_until_toast` ALREADY presses two cells inside the
+    // coordinate it is given (`double_click_burst(tui, x + 2, y)`), so
+    // the offsets below are the EXTRA cells past those two: the press
+    // lands at needle_col + 2 + offset, INSIDE the token's own class
+    // run (the space run's middle space, "café"'s 'f', "word"'s 'r',
+    // the path's '/', the URL's host, the punct run's middle).
+    let states: &[(&str, &str, usize)] = &[
+        ("g601-path", "/tmp/opencode/t9w1-geom160/project", 2),
+        ("g601-url", "example.com/a.b", 1),
+        ("g601-punct", ";;;,,,:::(((", 2),
+        ("g601-space", "aa   bb", 1),
+        ("g601-accent", "café über", 0),
+        ("g601-cjk-mix", "word汉字mix", 0),
+    ];
+    let mut ref_toasts = Vec::new();
+    for (state, needle, offset) in states {
+        // Toast-TTL discipline: the previous state's copy toast (5 s
+        // TTL) must clear before this state's burst so the toast wait
+        // below gates THIS state's release (the 6 s beat clears both
+        // ends; the multi-click window resets with it).
+        std::thread::sleep(Duration::from_secs(6));
+        let rust_anchor = find_needle(&rig.rust_tui, needle);
+        let (rust_toast, rust_row) = rust_anchor
+            .map_or((false, 0), |(x, y)| word_select_until_toast(&mut rig.rust_tui, x + offset, y));
+        std::thread::sleep(Duration::from_millis(300));
+        let rust_grid = format!(
+            "{}== style map (token row ±1) ==\n{}",
+            rig.rust_tui.screen_text(),
+            style_map(&rig.rust_tui, rust_row)
+        );
+        let ref_anchor = find_needle(&rig.ref_tui, needle);
+        let (ref_toast, ref_row) = ref_anchor
+            .map_or((false, 0), |(x, y)| word_select_until_toast(&mut rig.ref_tui, x + offset, y));
+        ref_toasts.push((state, ref_toast));
+        std::thread::sleep(Duration::from_millis(300));
+        let ref_grid = format!(
+            "{}== style map (token row ±1) ==\n{}",
+            rig.ref_tui.screen_text(),
+            style_map(&rig.ref_tui, ref_row)
+        );
+        let rust_grid = rig.normalize(&rust_grid);
+        let ref_grid = rig.normalize(&ref_grid);
+        dump_grid(&format!("stw11-{state}-ref"), &ref_grid);
+        dump_grid(&format!("stw11-{state}-rust"), &rust_grid);
+        export_grid_diff("stw11", state, &ref_grid, &rust_grid);
+        // Diagnostics only (W12 — no in-test rust-side judgment).
+        eprintln!(
+            "STW13 G-601 {state}: rust toast={rust_toast} anchor={rust_anchor:?}, ref \
+             toast={ref_toast} anchor={ref_anchor:?}"
+        );
+    }
+    drop(rig);
+    assert!(
+        rust_replied && ref_replied,
+        "STW13 G-601 RED (rig): the payload reply did not settle rust={rust_replied} \
+         ref={ref_replied}"
+    );
+    // REF-side scenario-content sanity only (W12): every state's ref
+    // copy toast — the proof the burst double-clicked and the release
+    // resolved a word selection over the token row.
+    for (state, ref_toast) in &ref_toasts {
+        assert!(
+            ref_toast,
+            "STW13 G-601 RED (ref-side sanity): the ref copy toast never painted for {state}"
+        );
+    }
 }
