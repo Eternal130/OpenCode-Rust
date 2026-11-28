@@ -161,6 +161,25 @@ fn wait_both_screen(
     })
 }
 
+/// G-600 — the trimmed-row twin of [`wait_both_screen`]: both ends'
+/// parsed grids poll concurrently for a standalone row trimming to
+/// `text` (the palette's search-row filter echo).
+fn wait_both_screen_row(
+    rust_tui: &TuiProcess,
+    ref_tui: &TuiProcess,
+    text: &str,
+    rust_secs: u64,
+    ref_secs: u64,
+) -> (bool, bool) {
+    std::thread::scope(|scope| {
+        let rust_leg =
+            scope.spawn(move || rust_tui.wait_for_screen_row(text, Duration::from_secs(rust_secs)));
+        let ref_leg =
+            scope.spawn(move || ref_tui.wait_for_screen_row(text, Duration::from_secs(ref_secs)));
+        (rust_leg.join().unwrap_or(false), ref_leg.join().unwrap_or(false))
+    })
+}
+
 /// slowF (2026-11-28, the battery pair family): the PAIR-CONCURRENT
 /// settled capture — both ends' captures run as scope legs (the slowE
 /// harness API, the remarks replayed in the serial annotation order),
@@ -386,14 +405,30 @@ fn s3_palette_grid_pair() {
     // FILTERS the list down to it on both ends — a row-exact content
     // assertion that sidesteps the G-434 catalog-vintage free tier
     // (asserted separately below for presence).
-    // slowF: the palette-open gate is the unfiltered list's default
-    // model row on BOTH ends (the s3 shape — fired at t+0 in the
-    // baseline) — the dot poll and the filter typing that follow both
-    // sit behind it.
+    // G-600 — the palette-mount gate is a PARSED-GRID wait for the
+    // dialog's own header ("Select model") on BOTH ends (the s6
+    // rework, identical here: the old RAW-stream wait for
+    // "claude-opus-4-7" matched the BOOT frame's composer hint and
+    // returned in microseconds — vacuous; it only ever "worked" here
+    // because the s3 filter equals the default model). A short
+    // per-end quiescent beat follows (the ref's focus handoff rides
+    // setTimeout(1 ms), ui/dialog-select.tsx:699-707), then the
+    // filter, then the search-row echo gate.
     rig.write_both(b"\x18m");
-    let (rust_open, ref_open) =
-        wait_both(&rig.rust_tui, &rig.ref_tui, b"claude-opus-4-7", 0, 20, 0, 30);
+    let (rust_mounted, ref_mounted) =
+        wait_both_screen(&rig.rust_tui, &rig.ref_tui, "Select model", 10, 20);
+    // A per-end quiet beat past the header (the focus handoff) — a
+    // drive gate, the verdict is never asserted.
+    let _ = rig.rust_tui.wait_quiescent(Duration::from_millis(200), Duration::from_secs(3));
+    let _ = rig.ref_tui.wait_quiescent(Duration::from_millis(200), Duration::from_secs(3));
     rig.write_both(b"claude-opus-4-7");
+    // G-600 — the filter-echo gate: the search row carries the typed
+    // filter (a standalone row trimming to the filter text — the
+    // unfiltered list's default row carries the selection dot, so the
+    // bare row appears only once the input echoed the text). Ref
+    // asserted; the rust verdict rides the exports below.
+    let (rust_echo, ref_echo) =
+        wait_both_screen_row(&rig.rust_tui, &rig.ref_tui, "claude-opus-4-7", 10, 20);
     // CI-slower runners paint the selection dot asynchronously — the
     // first CI triggers asserted a pre-settle capture (forensics dumps
     // taken seconds later HAD the dot on both ends). Wait for the
@@ -435,9 +470,18 @@ fn s3_palette_grid_pair() {
     dump_grid("s3-palette-ref", &ref_grid);
     dump_grid("s3-palette-rust", &rust_grid);
     drop(rig);
+    // G-600 — the mount gate is rig health (BOTH ends); the ref echo
+    // is the harness-fix sanity assert. The old "palette lists the
+    // replay model" raw-stream assert was the vacuous gate's verdict;
+    // the rust-side mount/echo verdicts now ride the survey + the
+    // exported grid.
     assert!(
-        rust_open && ref_open,
-        "S3 RED: palette lists the replay model rust={rust_open} ref={ref_open}"
+        rust_mounted && ref_mounted,
+        "S3 RED (rig): palette mount rust={rust_mounted} ref={ref_mounted}"
+    );
+    assert!(
+        ref_echo,
+        "S3 RED (ref-side rig sanity): the ref search row never echoed the filter"
     );
     assert!(
         rust_dot && ref_dot,
@@ -456,6 +500,15 @@ fn s3_palette_grid_pair() {
          model={ref_selected}"
     );
     export_grid_diff("s3", "palette", &ref_grid, &rust_grid);
+    export_survey(
+        "s3",
+        "palette-rust-needles",
+        &[
+            ("rust palette mounted (Select model header, ref=1)", 1, u64::from(rust_mounted)),
+            ("rust filter echo on the search row (ref=1)", 1, u64::from(rust_echo)),
+        ],
+        Some(&rust_grid),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -580,14 +633,37 @@ fn s6_hot_reload_palette_grid_pair() {
     // Same as S3: open the palette and FILTER to the new model — the
     // unfiltered viewport's top is the catalog-vintage free tier
     // (G-434), so the configured model rows are reached via search.
-    // slowF: the fixed 500 ms palette-open beat is now the s3 gate —
-    // the unfiltered palette listing the DEFAULT model row
-    // ("claude-opus-4-7") on BOTH ends proves the dialog mounted
-    // before the filter text is typed (typing into a not-yet-open
-    // palette would send the filter to the composer instead).
+    // G-600 — the palette-mount gate is a PARSED-GRID wait for the
+    // dialog's own header ("Select model") on BOTH ends. The OLD
+    // gate was a RAW-stream scan for "claude-opus-4-7" — a needle the
+    // BOOT frame's composer hint already carries ("Build ·
+    // claude-opus-4-7 Replay Anthropic"), so it returned in
+    // microseconds while the palette was still mounting: the filter
+    // was typed ~1 ms after the chord, BEFORE the ref palette's
+    // search input took focus (the focus handoff rides a
+    // setTimeout(1 ms) after the ref callback, ui/dialog-select.tsx:
+    // 699-707, and "modal" input mode is pushed in an effect,
+    // ui/dialog.tsx:90-94) — under load the first palette render
+    // delayed focus past the filter's arrival, the bytes went
+    // nowhere, and the palette stayed unfiltered: the listing
+    // predicate was UNSATISFIABLE in that try, not thin-deadlined.
+    // The mount gate rides the header face, which renders only once
+    // the dialog is up; a short per-end quiescent beat follows (the
+    // focus handoff), then the filter.
     rig.write_both(b"\x18m");
-    let (_, _) = wait_both(&rig.rust_tui, &rig.ref_tui, b"claude-opus-4-7", 0, 10, 0, 20);
+    let (rust_mounted, ref_mounted) =
+        wait_both_screen(&rig.rust_tui, &rig.ref_tui, "Select model", 10, 20);
+    // A per-end quiet beat past the header (the focus handoff) — a
+    // drive gate, the verdict is never asserted.
+    let _ = rig.rust_tui.wait_quiescent(Duration::from_millis(200), Duration::from_secs(3));
+    let _ = rig.ref_tui.wait_quiescent(Duration::from_millis(200), Duration::from_secs(3));
     rig.write_both(b"claude-sonnet-4-6");
+    // G-600 — the filter-echo gate: the search row carries the typed
+    // filter (a standalone row trimming to the filter text — the
+    // unfiltered list never shows a bare configured-model row). Ref
+    // asserted; the rust verdict rides the exports below.
+    let (rust_echo, ref_echo) =
+        wait_both_screen_row(&rig.rust_tui, &rig.ref_tui, "claude-sonnet-4-6", 10, 20);
     // G-437 CLOSED (gwave-1): the TUI re-syncs the model/provider
     // lists on the `model.updated`/`provider.updated`/
     // `integration.updated`/`config.updated` inventory events (the
@@ -617,6 +693,19 @@ fn s6_hot_reload_palette_grid_pair() {
         (200..300).contains(&reload_status) && status == 200 && body.contains("claude-sonnet-4-6"),
         "S6 RED: reload={reload_status} model={status}; rust API body: {body}"
     );
+    // G-600 — the mount gate is rig health (BOTH ends: a palette that
+    // never opened misroutes the filter keystrokes); the ref echo is
+    // the harness-fix sanity assert. The rust-side mount/echo verdicts
+    // ride the survey + the exported grid (a blank or unfiltered rust
+    // palette there = un-adjudicated rows = controller red).
+    assert!(
+        rust_mounted && ref_mounted,
+        "S6 RED (rig): palette mount rust={rust_mounted} ref={ref_mounted}"
+    );
+    assert!(
+        ref_echo,
+        "S6 RED (ref-side rig sanity): the ref search row never echoed the filter"
+    );
     // Ref-side sanity only (W12/2.2#12): a ref palette that never
     // listed the hot-added model is a rig break. The rust-side
     // listing (the retired G-437 pin) rides the exported diff.
@@ -625,6 +714,15 @@ fn s6_hot_reload_palette_grid_pair() {
         "S6 RED (ref-side rig sanity): the ref palette never listed the hot-added model"
     );
     export_grid_diff("s6", "hotreload", &ref_grid, &rust_grid);
+    export_survey(
+        "s6",
+        "hotreload-rust-needles",
+        &[
+            ("rust palette mounted (Select model header, ref=1)", 1, u64::from(rust_mounted)),
+            ("rust filter echo on the search row (ref=1)", 1, u64::from(rust_echo)),
+        ],
+        Some(&rust_grid),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -872,6 +970,22 @@ impl TuiProcess {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if self.screen_has(needle) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
+    /// G-600 — the palette filter-echo wait: the SEARCH row carries
+    /// the typed filter (a standalone row that trims to exactly
+    /// `text` — the list's selected row carries the selection dot, and
+    /// the unfiltered list never shows a bare configured-model row, so
+    /// the trimmed row appears only once the input echoed the text).
+    fn wait_for_screen_row(&self, text: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.screen_text().lines().any(|line| line.trim() == text) {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -1272,6 +1386,51 @@ fn geom_probe(tag: &str, scenario: &str, cols: u16, rows: u16) {
     // (the same needle the boot-2 state-A gate uses at that width).
     assert!(rig.alive(), "GEOM rig RED: a TUI died before state home0");
     let boot1_needle: &str = if cols <= 16 { "Ask" } else { "█▀▀█" };
+    // G-599(ii) — the wide class (the geom160 leg): the settled
+    // phase-B face — the hero, the hints row, the catalog-gated
+    // statusline row and no ASCII `...` in the hints row (phase A,
+    // the ref-inherent first-render glitch the controller ruled
+    // class ②, carries the hints row inside the Prompt's own footer
+    // with the location label NATIVELY truncated to head + `...` +
+    // tail). Capture per end with retry, a 10 s cap, then export the
+    // BEST grid as-is — an end that never reaches phase B stays
+    // observable, never blank or skipped. The narrow legs keep the
+    // boot-face capture below: the phase-B rows do not fit at <=40
+    // cols (va3 grid evidence), so the retry would burn its cap on
+    // every run.
+    let wide = cols >= 80;
+    let phase_b = |grid: &str| -> bool {
+        let hero = grid.contains(boot1_needle);
+        let statusline = grid.contains("Build ·");
+        let hints = grid.lines().find(|line| line.contains("shift+tab"));
+        hero && statusline && hints.is_some_and(|line| !line.contains("..."))
+    };
+    let phase_b_score = |grid: &str| -> u32 {
+        let hero = u32::from(grid.contains(boot1_needle));
+        let statusline = u32::from(grid.contains("Build ·"));
+        let hints = grid.lines().find(|line| line.contains("shift+tab"));
+        let hints_present = u32::from(hints.is_some());
+        let hints_clean = u32::from(hints.is_some_and(|line| !line.contains("...")));
+        hero + statusline + hints_present + hints_clean
+    };
+    let capture_phase_b = |tui: Option<&TuiProcess>| -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut best: (u32, String) = (0, tui.expect("tui").screen_text());
+        loop {
+            let grid = tui.expect("tui").screen_text();
+            if phase_b(&grid) {
+                return grid;
+            }
+            let score = phase_b_score(&grid);
+            if score > best.0 {
+                best = (score, grid);
+            }
+            if Instant::now() > deadline {
+                return best.1;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
     // slowF: the <=16-col leg takes a 2 s beat AFTER the "Ask" face —
     // the composer's BOTTOM row (the truncated suggestion row under
     // "Ask a") paints ~1-3 s later; the old full-timeout capture had
@@ -1303,11 +1462,39 @@ fn geom_probe(tag: &str, scenario: &str, cols: u16, rows: u16) {
             std::thread::sleep(Duration::from_millis(100));
         }
     };
-    let h0_ref = rig.normalize(&capture_boot_face(rig.ref_tui.as_ref()));
-    let h0_rust = rig.normalize(&capture_boot_face(rig.rust_tui.as_ref()));
+    let h0_ref_raw = if wide {
+        capture_phase_b(rig.ref_tui.as_ref())
+    } else {
+        capture_boot_face(rig.ref_tui.as_ref())
+    };
+    let h0_rust_raw = if wide {
+        capture_phase_b(rig.rust_tui.as_ref())
+    } else {
+        capture_boot_face(rig.rust_tui.as_ref())
+    };
+    let h0_ref = rig.normalize(&h0_ref_raw);
+    let h0_rust = rig.normalize(&h0_rust_raw);
     dump_grid(&format!("{scenario}-home0-ref"), &h0_ref);
     dump_grid(&format!("{scenario}-home0-rust"), &h0_rust);
     export_grid_diff(scenario, "home0", &h0_ref, &h0_rust);
+    if wide {
+        // G-599(ii) — keep the statusline-order face observable via
+        // the survey (the capture retry gates on the row's arrival, so
+        // a missing or reordered row is a scalar divergence row, not
+        // only a grid diff).
+        let statusline_rows = |grid: &str| -> u64 {
+            grid.matches("Build · claude-opus-4-7 Replay Anthropic").count() as u64
+        };
+        export_survey(
+            scenario,
+            "home0-statusline-order",
+            &[
+                ("ref statusline row (agent · model · Replay Anthropic order)", 1, statusline_rows(&h0_ref)),
+                ("rust statusline row (agent · model · Replay Anthropic order)", 1, statusline_rows(&h0_rust)),
+            ],
+            None,
+        );
+    }
     assert!(
         geom_wait_api(&rig.rust_url, rig.rust_password.as_deref()),
         "GEOM rig RED: rust API never came up"
@@ -1350,13 +1537,41 @@ fn geom_probe(tag: &str, scenario: &str, cols: u16, rows: u16) {
     let rust_a = face(rig.rust_tui.as_ref());
     let ref_a = face(rig.ref_tui.as_ref());
     assert!(rig.alive(), "GEOM rig RED: a TUI died before state A");
-    // Capture the instant the condition holds — same hero-lifecycle
-    // discipline as home0 (no settle slack between wait and capture).
-    let a_ref = rig.normalize(&rig.ref_tui.as_ref().expect("ref tui").screen_text());
-    let a_rust = rig.normalize(&rig.rust_tui.as_ref().expect("rust tui").screen_text());
+    // G-599(ii) — the wide class captures the settled phase-B face per
+    // end (the same retry/score/cap form as home0; the narrow legs
+    // keep the capture-the-instant discipline — the phase-B rows do
+    // not fit there). No settle slack between wait and capture.
+    let a_ref_raw = if wide {
+        capture_phase_b(rig.ref_tui.as_ref())
+    } else {
+        rig.ref_tui.as_ref().expect("ref tui").screen_text()
+    };
+    let a_rust_raw = if wide {
+        capture_phase_b(rig.rust_tui.as_ref())
+    } else {
+        rig.rust_tui.as_ref().expect("rust tui").screen_text()
+    };
+    let a_ref = rig.normalize(&a_ref_raw);
+    let a_rust = rig.normalize(&a_rust_raw);
     dump_grid(&format!("{scenario}-home-ref"), &a_ref);
     dump_grid(&format!("{scenario}-home-rust"), &a_rust);
     export_grid_diff(scenario, "home", &a_ref, &a_rust);
+    if wide {
+        // G-599(ii) — the statusline-order face stays survey-observable
+        // for the home state too.
+        let statusline_rows = |grid: &str| -> u64 {
+            grid.matches("Build · claude-opus-4-7 Replay Anthropic").count() as u64
+        };
+        export_survey(
+            scenario,
+            "home-statusline-order",
+            &[
+                ("ref statusline row (agent · model · Replay Anthropic order)", 1, statusline_rows(&a_ref)),
+                ("rust statusline row (agent · model · Replay Anthropic order)", 1, statusline_rows(&a_rust)),
+            ],
+            None,
+        );
+    }
     // State B — `<leader>l` opens the Sessions dialog. Rig health: the
     // REF dialog must show its session rows (a ref that never opened it
     // is a rig break, never a pass); at 10x6 the titles truncate away

@@ -2426,6 +2426,74 @@ pub fn normalization_names() -> Vec<String> {
 /// every fired one is exported in the report's
 /// `normalizations_applied`).
 #[must_use]
+/// G-599(ii) — re-expand the SINGLE mid-tag ellipsis forms of a known
+/// sandbox root: the ASCII `...` form (the ref's phase-A native
+/// truncation — `locationWidth` starts at the terminal width,
+/// `prompt/index.tsx:1621`, so `/tmp/opencode/t9w1-<pid>-geom160ref`
+/// renders as `/tmp/opencode/t9w1...-geom160ref` until `onSizeChange`
+/// corrects it) and the single-char `…` variant
+/// (`t9w1…-geom160ref`, the geom160-home0-path-ellipsis-unreexpanded
+/// shape). Around each ellipsis a head is grown backward against the
+/// root's PREFIX and a tail forward against the root's SUFFIX; a
+/// genuine truncation carries a meaningful head (≥4), a non-empty
+/// tail, and at least one hidden middle char, and the span is replaced
+/// with the full root (the `sandbox-roots` substitution then fires).
+/// `true` when any replacement landed.
+fn reexpand_midtag_ellipsis(row: &mut String, roots: &[&str]) -> bool {
+    let mut fired = false;
+    for root in roots {
+        if root.len() < 12 {
+            continue;
+        }
+        let root_bytes = root.as_bytes();
+        let mut search_from = 0usize;
+        while let Some(at) = find_ellipsis(&row[search_from..]).map(|rel| search_from + rel) {
+            let row_bytes = row.as_bytes();
+            // Both ellipsis forms are three bytes wide on the wire:
+            // ASCII `...` and the UTF-8 encoding of `…` (U+2026).
+            let width = 3;
+            // Grow the head: the largest h with row[at-h..at] == root[..h].
+            let mut head = 0usize;
+            while at >= head + 1
+                && head < root_bytes.len()
+                && row_bytes[at - head - 1] == root_bytes[head]
+            {
+                head += 1;
+            }
+            // Grow the tail: the largest t with
+            // row[at+3..at+3+t] == root[root.len()-t..].
+            let mut tail = 0usize;
+            while at + width + tail < row_bytes.len()
+                && tail < root_bytes.len()
+                && row_bytes[at + width + tail] == root_bytes[root_bytes.len() - tail - 1]
+            {
+                tail += 1;
+            }
+            if head >= 4 && tail >= 1 && head + tail < root_bytes.len() {
+                *row = format!("{}{}{}", &row[..at - head], root, &row[at + width + tail..]);
+                fired = true;
+                search_from = at - head + root.len();
+            } else {
+                search_from = at + width;
+            }
+        }
+    }
+    fired
+}
+
+/// The byte offset of the next single mid-tag ellipsis — ASCII `...`
+/// or the single-char `…` (U+2026, three bytes) — in `hay`, or `None`.
+fn find_ellipsis(hay: &str) -> Option<usize> {
+    let ascii = hay.find("...");
+    let unicode = hay.find('…');
+    match (ascii, unicode) {
+        (Some(a), Some(u)) => Some(a.min(u)),
+        (Some(a), None) => Some(a),
+        (None, Some(u)) => Some(u),
+        (None, None) => None,
+    }
+}
+
 pub fn normalize_grid(grid: &str, roots: &[&str]) -> String {
     let mut out = String::with_capacity(grid.len());
     for line in grid.lines() {
@@ -2446,6 +2514,18 @@ pub fn normalize_grid(grid: &str, roots: &[&str]) -> String {
         }
         if row.contains("/…/openco…/") {
             row = row.replace("/…/openco…/", "/tmp/opencode/");
+            mark_fired("ellipsis-path-reexpand");
+        }
+        // G-599(ii) — the ref's NATIVE first-render path truncation:
+        // a SINGLE mid-tag ellipsis (ASCII `...` in the phase-A frame
+        // — `locationWidth` starts at the terminal width,
+        // prompt/index.tsx:1621, so the location label truncates to
+        // head + `...` + tail; the single-char `…` mid-tag variant is
+        // the geom160-home0-path-ellipsis-unreexpanded shape). Both
+        // forms must re-expand to the full root so the substitution
+        // below can fire — a phase-A frame that slips past the
+        // capture retry still compares equal on the path face.
+        if reexpand_midtag_ellipsis(&mut row, roots) {
             mark_fired("ellipsis-path-reexpand");
         }
         for root in roots {
@@ -2823,6 +2903,11 @@ fn grid_divergences(ref_grid: &str, rust_grid: &str) -> Vec<serde_json::Value> {
 /// (JSON + human-readable .txt). Divergences empty = EXACT. The
 /// normalizations list makes every environmental artifact the
 /// normalizer stripped VISIBLE to the adjudication side.
+///
+/// G-598 H2 — a DIVERGENT state attaches its full grids in-band (no
+/// env gate: the report carries its own evidence, the same in-band
+/// form `export_survey`'s screen attach uses) so controller-side
+/// triage never depends on a separate dump surviving.
 pub fn export_grid_diff(scenario: &str, state: &str, ref_grid: &str, rust_grid: &str) -> usize {
     let divergences = grid_divergences(ref_grid, rust_grid);
     // va5: full-grid dump for source-anchored triage (env-gated so
@@ -2841,6 +2926,19 @@ pub fn export_grid_diff(scenario: &str, state: &str, ref_grid: &str, rust_grid: 
         "quiescence": quiescence_names(),
     });
     write_diff_report(scenario, state, &report, None);
+    if !divergences.is_empty() {
+        let dir = diff_report_dir();
+        let base = format!("{scenario}-{state}");
+        let _ = std::fs::write(dir.join(format!("{base}.ref-grid.txt")), ref_grid);
+        let _ = std::fs::write(dir.join(format!("{base}.rust-grid.txt")), rust_grid);
+        let note = format!("attached grids: {base}.ref-grid.txt / {base}.rust-grid.txt\n");
+        let _ = std::fs::write(
+            dir.join(format!("{base}.txt")),
+            std::fs::read_to_string(dir.join(format!("{base}.txt")))
+                .unwrap_or_default()
+                + &note,
+        );
+    }
     divergences.len()
 }
 
