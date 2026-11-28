@@ -17115,8 +17115,8 @@ fn multiclick_tolerance_and_cap() {
     use crate::input_term::{MouseButton, MouseEventKind};
     let mut app = selection_app();
     let press = |app: &mut App, col: u16, row: u16| {
-        app.mouse_event(&mouse(MouseEventKind::Down(MouseButton::Left), col as u16, row as u16));
-        app.mouse_event(&mouse(MouseEventKind::Up(MouseButton::Left), col as u16, row as u16));
+        app.mouse_event(&mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+        app.mouse_event(&mouse(MouseEventKind::Up(MouseButton::Left), col, row));
     };
     press(&mut app, 10, 3);
     assert_eq!(app.selection_click_count, 1);
@@ -17151,8 +17151,8 @@ fn multiclick_window_reads_the_dispatch_clock() {
     use crate::input_term::{MouseButton, MouseEventKind};
     let mut app = selection_app();
     let press = |app: &mut App, col: u16, row: u16| {
-        app.mouse_event(&mouse(MouseEventKind::Down(MouseButton::Left), col as u16, row as u16));
-        app.mouse_event(&mouse(MouseEventKind::Up(MouseButton::Left), col as u16, row as u16));
+        app.mouse_event(&mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+        app.mouse_event(&mouse(MouseEventKind::Up(MouseButton::Left), col, row));
     };
     // Delta 500 — the window's inclusive edge: the count continues
     // while the store clock jumps 90 s PAST both instants (the old

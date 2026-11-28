@@ -2461,7 +2461,7 @@ fn reexpand_midtag_ellipsis(row: &mut String, roots: &[&str]) -> bool {
             // composer's `Ask anything…`).
             let mut head = 0usize;
             for k in (1..=at.min(root.len())).rev() {
-                if row.is_char_boundary(at - k) && &row[at - k..at] == &root[..k] {
+                if row.is_char_boundary(at - k) && row[at - k..at] == root[..k] {
                     head = k;
                     break;
                 }
@@ -2473,7 +2473,7 @@ fn reexpand_midtag_ellipsis(row: &mut String, roots: &[&str]) -> bool {
             let rest = row_len.saturating_sub(at + WIDTH);
             for t in (1..=rest.min(root.len())).rev() {
                 if row.is_char_boundary(at + WIDTH + t)
-                    && &row[at + WIDTH..at + WIDTH + t] == &root[root.len() - t..]
+                    && row[at + WIDTH..at + WIDTH + t] == root[root.len() - t..]
                 {
                     tail = t;
                     break;
