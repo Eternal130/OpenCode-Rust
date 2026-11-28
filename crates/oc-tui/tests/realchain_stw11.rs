@@ -155,6 +155,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":
 
 event: message_stop
 data: {"type":"message_stop"}
+
 "#;
 
 /// The G-601 anchor rig: the stw11 twin with the PAYLAN-seeded
@@ -459,15 +460,20 @@ fn stw13_g601_word_boundary_pair() {
     // (each state's needle below finds its own row on each end).
     let (rust_replied, ref_replied) =
         wait_both(&rig.rust_tui, &rig.ref_tui, b"G601-PATH", rust_from, 30, ref_from, 60);
-    // (state, the token needle, the press offset inside the needle)
-    // — the press lands INSIDE the token's own class run.
+    // (state, the token needle, the press offset) —
+    // `word_select_until_toast` ALREADY presses two cells inside the
+    // coordinate it is given (`double_click_burst(tui, x + 2, y)`), so
+    // the offsets below are the EXTRA cells past those two: the press
+    // lands at needle_col + 2 + offset, INSIDE the token's own class
+    // run (the space run's middle space, "café"'s 'f', "word"'s 'r',
+    // the path's '/', the URL's host, the punct run's middle).
     let states: &[(&str, &str, usize)] = &[
-        ("g601-path", "/tmp/opencode/t9w1-geom160/project", 4),
-        ("g601-url", "example.com/a.b", 3),
-        ("g601-punct", ";;;,,,:::(((", 4),
-        ("g601-space", "aa   bb", 3),
-        ("g601-accent", "café über", 2),
-        ("g601-cjk-mix", "word汉字mix", 3),
+        ("g601-path", "/tmp/opencode/t9w1-geom160/project", 2),
+        ("g601-url", "example.com/a.b", 1),
+        ("g601-punct", ";;;,,,:::(((", 2),
+        ("g601-space", "aa   bb", 1),
+        ("g601-accent", "café über", 0),
+        ("g601-cjk-mix", "word汉字mix", 0),
     ];
     let mut ref_toasts = Vec::new();
     for (state, needle, offset) in states {

@@ -409,10 +409,18 @@ pub fn selected_text_resolved(frame: &Frame, resolved: &ResolvedSelection) -> St
         let last_row = y + 1 == rect.y + rect.height;
         let first_row = y == rect.y;
         let start = if first_row { resolved.first_row_start } else { rect.x }.max(rect.x);
+        // G-601 — every row's slice clamps to the row's TEXT EXTENT
+        // (the grid padding beyond it is not buffer content): the
+        // ref's `getSelectedText` is the raw char range
+        // (`getTextRange`, text-buffer-view.zig:1219-1223 — NO trim),
+        // so a boundary-class run's SPACES are content and must
+        // survive the copy (the old per-row `trim_end` ate them: a
+        // space-run word selection copied EMPTY while the ref copied
+        // the spaces and toasted).
         let end = if last_row {
             resolved.last_row_end.min(row_extent(row))
         } else {
-            (rect.x + rect.width).min(row.len())
+            (rect.x + rect.width).min(row_extent(row))
         };
         let mut text = String::new();
         for x in start..end {
@@ -426,7 +434,7 @@ pub fn selected_text_resolved(frame: &Frame, resolved: &ResolvedSelection) -> St
                 text.push(ch);
             }
         }
-        lines.push(text.trim_end().to_owned());
+        lines.push(text);
     }
     while lines.last().is_some_and(String::is_empty) {
         lines.pop();
@@ -808,13 +816,14 @@ mod tests {
         // the row's padding, not text): "a ;;  " — the run is
         // cols 1..4 (the flanking space + ";;").
         assert_eq!(run("a ;;  ", 3), Some(SelectionRect { x: 1, y: 0, width: 3, height: 1 }));
-        // The extracted text of a boundary run (the row-tail trim
-        // drops the run's trailing space).
+        // The extracted text of a boundary run — G-601: the ref's
+        // copy is the raw char range (no trim), so the run's trailing
+        // space is content and survives.
         let frame = frame_of(&["a ;;;,,,::: b"]);
         let mut selection = ScreenSelection::default();
         selection.press(4, 0, 2);
         let resolved = selection.release(Some(&frame)).expect("the boundary run");
-        assert_eq!(selected_text_resolved(&frame, &resolved), " ;;;,,,:::");
+        assert_eq!(selected_text_resolved(&frame, &resolved), " ;;;,,,::: ");
     }
 
     /// G-601 — a press past the row's text extent selects nothing
