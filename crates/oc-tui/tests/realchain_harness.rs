@@ -2454,10 +2454,14 @@ fn reexpand_midtag_ellipsis(row: &mut String, roots: &[&str]) -> bool {
             let row_len = row.len();
             // The head: the largest k with row[at-k..at] == root[..k]
             // (a suffix of the row's pre-ellipsis bytes that is a
-            // prefix of the root).
+            // prefix of the root). The root is an ASCII path, so a
+            // match requires an ASCII byte — but the SLICE must stay
+            // on char boundaries either way (the row may carry
+            // multi-byte glyphs around the ellipsis, e.g. the
+            // composer's `Ask anything…`).
             let mut head = 0usize;
             for k in (1..=at.min(root.len())).rev() {
-                if &row[at - k..at] == &root[..k] {
+                if row.is_char_boundary(at - k) && &row[at - k..at] == &root[..k] {
                     head = k;
                     break;
                 }
@@ -2468,7 +2472,9 @@ fn reexpand_midtag_ellipsis(row: &mut String, roots: &[&str]) -> bool {
             let mut tail = 0usize;
             let rest = row_len.saturating_sub(at + WIDTH);
             for t in (1..=rest.min(root.len())).rev() {
-                if &row[at + WIDTH..at + WIDTH + t] == &root[root.len() - t..] {
+                if row.is_char_boundary(at + WIDTH + t)
+                    && &row[at + WIDTH..at + WIDTH + t] == &root[root.len() - t..]
+                {
                     tail = t;
                     break;
                 }
