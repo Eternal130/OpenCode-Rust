@@ -791,9 +791,9 @@ mod tests {
     /// G-601 — a boundary-class press selects the contiguous run of
     /// boundary-class characters in its own right ("space and tab
     /// runs are selectable instead of mapping to an adjacent word" —
-    /// spaces, punctuation, mixed). The SPAN is asserted as the rect
-    /// (the extracted text trims each row's tail, so an all-space
-    /// run's text extracts empty — the span is the face).
+    /// spaces, punctuation, mixed). The SPAN is asserted as the rect;
+    /// the extracted text is asserted at the end (the ref's raw char
+    /// range — no per-row trim).
     #[test]
     fn g601_boundary_runs_select_in_their_own_right() {
         let run = |row: &str, x: usize| -> Option<SelectionRect> {

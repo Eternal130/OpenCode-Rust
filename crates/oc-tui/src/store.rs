@@ -16880,10 +16880,11 @@ fn with_tool_part(
 /// ref reducer is `editTool` (`client/src/solid/data.ts:446-453`):
 /// the part is looked up by id and the event is DROPPED when either
 /// the assistant message or the tool part is missing (no new part, no
-/// new message — a bogus row is never created). The mapped events:
-/// `session.tool.input.delta` / `.ended`, `session.tool.called`,
-/// `session.tool.progress`, `session.tool.success`,
-/// `session.tool.failed` (data.ts:930-981).
+/// new message — a bogus row is never created). The events routed
+/// here: `session.tool.called`, `.progress`, `.success` and `.failed`.
+/// (`session.tool.input.delta` / `.ended` are `editTool` reducers in
+/// the ref too, data.ts:930-939; the port carries no arm for them —
+/// see the note at the `input.started` arm.)
 fn with_existing_tool_part(
     messages: &mut [Message],
     assistant: &str,

@@ -138,8 +138,8 @@
           "(?:Permission required|Shell command|cargo test|Allow once)"
         ]
       },
-      "classification": "framework-diff",
-      "justification": "ADJUDICATED (controller 2026-11-21, final): capture-phase framework-diff — the settled frame is EXACT on both ends (W13/W4 evidence); the mid-capture ask-dock placement (rust docked vs ref portal overlaying the transcript) is a portal-capture artifact with no settled-state behavior face. G-450 hint-row face FIXED (958e370a); the fullscreen-toggle behavior face landed in W14 (595104f7, the real ctrl+f toggle) — this entry's residual is the mid-capture placement phase only (stale wording corrected 2026-11-23).",
+      "classification": "pending-fix",
+      "justification": "PENDING-FIX (controller 2026-11-29; re-classified from framework-diff): DIVERGENCES G-604 + Open-gaps item 2. This state is the dialog-open STEADY state (the prompt stays up for the whole tool run), not a capture phase: the ref seats its permission block in the composer slot with the transcript's left border - 'Permission required', a blank, '$ cargo test', two blanks, the options row (8 rows, frame .test-logs/t9-pair-w13-po-dialog-ref-1795893528.txt) - while the port paints a borderless 13-row footer dock with a '# Shell command' title row the ref omits for shell asks, the resource-fallback line '- cargo test' and an unconditional scrollbar track (t9-pair-w13-po-dialog-rust-1795893528.txt). The 2026-11-21 justification ('a portal-capture artifact with no settled-state behavior face') was wrong about the face being transient and is withdrawn. The entry matches the divergent rows that carry the block's tokens; it must DISAPPEAR when lane vperm lands (the state turns EXACT), then it is retired. NOTE the shape is over-broad by construction (any row carrying these tokens on either side): a blanked rust transcript would also match here - the G-598 tripwires are the rust-needle SURVEY rows of the w13 states, not this entry.",
       "g_ref": "W13 report task 3",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-21",
@@ -277,8 +277,8 @@
           "█|┃"
         ]
       },
-      "classification": "needs-controller",
-      "justification": "va5 finding: the rust '█' column is the permission body's scrollbar track (footer/permission.rs mini-footer dock, PERMISSION_MOUNT_HEIGHT 16) vs the ref's composer-slot SessionQuestion (permission.tsx:514-523, border-left, maxHeight 15) — the same docked-placement family the controller ruled framework-diff for the mid-capture phase (w13-perm-once-dialog-midstream); the settled frame is EXACT. Structural rework candidate, parked with this record.",
+      "classification": "pending-fix",
+      "justification": "PENDING-FIX (controller 2026-11-29; resolved from needs-controller): DIVERGENCES G-604 + Open-gaps item 2. The block character is the port's permission-body scrollbar track, painted UNCONDITIONALLY (footer/permission.rs:89-92) where the ref's scrollbox shows a track only when the body overflows; the vertical-bar rows are the ref's composer-slot seating against the port's independent footer dock. Retired when lane vperm lands.",
       "g_ref": "needs-ledger",
       "adjudicated_by": "va4 normalizer fix triage",
       "adjudicated_at": "2026-11-23",
@@ -1064,36 +1064,20 @@
       "justification": "ADJUDICATED (controller 2026-11-28): va21h's resume-agent anchor (the va19sub two-phase re-export pattern — the v21g-rs precedent). Every residual row is the registered mini-frontend family: G-490 (the model group 'replay/claude-opus-4-7' vs 'claude-opus-4-7', the provider group 'replay' vs 'Replay Anthropic') and G-489 (the composer/statusline seating offset — the `┃` rows and the statusline rows shifted between the two ends). The agent face itself is EXACT on both ends in all three states (first-turn-settled / resume-settled / resume-second-turn read 'Plan'; the pre-fix port read 'Build') — 'Build' is deliberately NOT in this entry's shape, so a regression to it resurfaces as un-adjudicated. Before/after divergence counts 5→5 and 4→4; the third state is new (R30's un-anchored \"a new turn on --continue\"). Frame evidence: .test-logs/diff-reports/v21h-rs-*.txt"
     },
     {
-      "id": "geom160-home-hints-indented-midstream",
-      "scenario_pattern": "geom160",
-      "state_pattern": "home",
+      "id": "w13-perm-ask2-presentation",
+      "scenario_pattern": "w13-perm-*",
+      "state_pattern": "ask2",
       "shape": {
         "kind": "regex",
-        "ref_contains": [
-          "t9w1...-geom160ref/project"
-        ]
-      },
-      "classification": "framework-diff",
-      "justification": "ADJUDICATED (controller 2026-11-28; re-classified from needs-controller after the w13 stability diagnosis, frame- and source-verified): the ref end's PHASE-A first-render frame at a capture-the-instant state. The hints row is the Prompt's own footer (prompt/index.tsx:1875-1959, cols 43..117); `locationWidth` starts at the terminal width (:1621), so the location label is natively truncated to head + '...' + tail on the first render and corrected on the next frame by onSizeChange -> queueMicrotask(setLocationWidth) (:1882-1885) -> truncateFilePath (ui/file-path.tsx:31-76). The same frame exists for the first-boot home0 (.test-logs/t9-pair-geom160-home0-ref-1795850935.txt) and for home at .test-logs/t9-pair-geom160-home-ref-1795864038.txt; it lasts one frame normally and stretches under load; the EXACT anchors re-export (.test-logs/t9-pair-geom160-home-ref-1795864459.txt) shows phase B with the statusline row on both ends. RULING: class ② — a ref-inherent first-render glitch the port need not reproduce (DIVERGENCES G-599). The harness normalizer does not re-expand the ASCII '...' form, so the row stays raw. Lane stw13 makes the capture wait for phase B and teaches the normalizer the '...' form; this entry is retired at that merge.",
-      "g_ref": "st579 post-merge gate export 2026-11-28 19:07",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-28"
-    },
-    {
-      "id": "stw11-wordselect-boundary",
-      "scenario_pattern": "stw11",
-      "state_pattern": "wordselect",
-      "shape": {
-        "kind": "regex",
-        "rust_contains": [
-          "bbbbbbbbbc"
+        "any_contains": [
+          "\\S"
         ]
       },
       "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-28): the stw11 anchor's own tripwire row — DIVERGENCES G-601. On the reply row `     REALCHAIN-REPLAY-OK` (the press inside REALCHAIN) the ref word-selects the whole 19-cell hyphenated token (style class b x 19: opentui 0.5.14 selectWord extends over the same boundary-CLASS run and hyphen is not in default_word_boundaries, text-buffer-view.zig:65-83) while the port selects REALCHAIN only (b x 9, then the unselected text class c x 10: selection.rs is_word_codepoint is the editor's word-motion rule). The shape keys on the rust side's 9-cell run followed by the unselected class; it must DISAPPEAR when G-601's fix lands (then retire this entry). The state's toast face and every other row are EXACT.",
-      "g_ref": "stw11 lane anchor export 2026-11-28 21:50 (tree 6a156108 + the stw11 delta)",
+      "justification": "PENDING-FIX (controller 2026-11-29): DIVERGENCES G-604 + Open-gaps item 2. The stw13 lane's NEW ask2 states (the second, edit-tool ask) are whole-screen divergent because the port's 13-row borderless permission dock replaces the ref's 8-row composer-slot block: every transcript row above it shifts, and the block itself differs - ref 'Edit README.md' + the PatchDiff rows '1 - # t9 sandbox project' / '1 + # t9 sandbox project (tests green)' (routes/session/permission.tsx:22-110 EditBody), port the raw unified patch 'Index: README.md' / '===...' / '--- README.md' / '+++ README.md' / '@@ -1,1 +1,1 @@' / '-#' / '+#' (frames .test-logs/t9-pair-w13-po-ask2-{ref,rust}-1795893528.txt). The shape is deliberately the WHOLE state (any divergent row): the placement shift touches every row. MASKING CAVEAT: a G-598 regression at this state (a blanked rust transcript) would match this entry too - the G-598 tripwires are the rust-needle SURVEY rows the lane exports for these states (w13-perm-*-ask2-rust-needles, EXACT when the rust needles are present), which this entry's state pattern does not cover. The entry must DISAPPEAR when lane vperm lands (the states turn EXACT), then it is retired.",
+      "g_ref": "stw13 lane anchor export 2026-11-29 03:18:48 (tree 1ca1ee61 content)",
       "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-28"
+      "adjudicated_at": "2026-11-29"
     }
   ]
 }
