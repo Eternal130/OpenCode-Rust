@@ -7572,6 +7572,11 @@ impl Store {
     /// of the same assistant message carries that part unset/running.
     /// That clobber is the standing suspect for the wedged spinner;
     /// trace every occurrence with before/after statuses.
+    ///
+    /// G-598 H3 — the trace sees the merge OUTCOME (the caller passes
+    /// the merged list), and a local part — settled OR unsettled —
+    /// vanishing from the result is the blanking race's signature
+    /// (an unsettled loss was previously silent).
     fn trace_snapshot_downgrade(
         &self,
         source: &str,
@@ -7600,7 +7605,8 @@ impl Store {
                             "downgrade source={source} session={session_id} msg={id} part={part_id} {before:?} -> {after:?}"
                         ));
                     }
-                    None if before.settled() => {
+                    None => {
+                        // G-598 H3 — a part loss (settled or unsettled).
                         self.trace_ingest(&format!(
                             "downgrade source={source} session={session_id} msg={id} part={part_id} {before:?} -> MISSING"
                         ));
@@ -7637,14 +7643,17 @@ impl Store {
             }
         }
         self.snapshot_authoritative.borrow_mut().insert(session_id.to_owned(), authoritative);
-        let incoming = {
-            let old = self.messages.get().by_session.get(session_id).cloned().unwrap_or_default();
-            self.trace_snapshot_downgrade("set_messages", session_id, &old, &messages);
-            // G-442 — the freshest-copy rule (see `local_is_fresher`):
-            // a resync page serialized mid-stream must not regress a
-            // local assistant the live stream has already settled.
-            prefer_fresher_local(messages, &old)
-        };
+        let old = self.messages.get().by_session.get(session_id).cloned().unwrap_or_default();
+        // G-442 — the freshest-copy rule (see `local_is_fresher`): a
+        // resync page serialized mid-stream must not regress a local
+        // assistant the live stream has already settled. The
+        // wholesale replace itself stands (the ref's `message.sync`
+        // REPLACES the list, data.ts:1628-1654; the G-598 P1 open-part
+        // merge is scoped to the session-open fetch arm).
+        let incoming = prefer_fresher_local(messages, &old, false);
+        // G-598 H3 — trace the merge outcome (see the MessagesSnapshot
+        // arm).
+        self.trace_snapshot_downgrade("set_messages", session_id, &old, &incoming);
         self.messages.update(|state| {
             state.by_session.insert(session_id.to_owned(), incoming);
         });
@@ -14725,25 +14734,30 @@ impl Store {
                     // text ordinal announced.
                     self.clear_text_announced(&session_id, message.id());
                 }
-                {
-                    let local = self
-                        .messages
-                        .get()
-                        .by_session
-                        .get(&session_id)
-                        .cloned()
-                        .unwrap_or_default();
-                    self.trace_snapshot_downgrade("snapshot", &session_id, &local, &messages);
-                }
+                // G-598 P1 — the merge keeps an OPEN local assistant's
+                // parts (`prefer_fresher_local` → `merge_open_assistant`);
+                // the local-only rows append below.
+                let local = self
+                    .messages
+                    .get()
+                    .by_session
+                    .get(&session_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let merged = prefer_fresher_local(messages, &local, true);
+                // G-598 H3 — trace the merge OUTCOME (a part vanishing
+                // from the local rows is the blanking signature; the raw
+                // page's shape alone was noise — the merge may keep the
+                // local copy).
+                self.trace_snapshot_downgrade("snapshot", &session_id, &local, &merged);
                 self.messages.update(|state| {
-                    let local = state.by_session.remove(&session_id).unwrap_or_default();
                     let mut ids = std::collections::HashSet::new();
-                    let mut merged = prefer_fresher_local(messages, &local);
                     for message in &merged {
                         ids.insert(message.id().to_owned());
                     }
-                    merged.extend(local.into_iter().filter(|message| !ids.contains(message.id())));
-                    state.by_session.insert(session_id, merged);
+                    let mut out = merged;
+                    out.extend(local.into_iter().filter(|message| !ids.contains(message.id())));
+                    state.by_session.insert(session_id, out);
                 });
             }
             // TUI-TD05 — the older page PREPENDS (v2 `loadMore`:
@@ -15739,7 +15753,9 @@ impl Store {
                 let input = event.data.get("input").cloned();
                 let created = event.created;
                 self.update_messages(&session, |messages| {
-                    with_tool_part(messages, &assistant, &part_id, |part| {
+                    // G-598 P2 — find-only: the ref's `editTool` drops
+                    // the event on a missing target (data.ts:446-453).
+                    with_existing_tool_part(messages, &assistant, &part_id, |part| {
                         if let Part::Tool { time, state, name, .. } = part {
                             // G-07: the devtools `tools` panel's
                             // last-call row (no registered-tool
@@ -15767,7 +15783,9 @@ impl Store {
                 let Some(part_id) = event.string("id") else { return };
                 let metadata = event.data.get("metadata").cloned();
                 self.update_messages(&session, |messages| {
-                    with_tool_part(messages, &assistant, &part_id, |part| {
+                    // G-598 P2 — find-only: the ref's `editTool` drops
+                    // the event on a missing target (data.ts:446-453).
+                    with_existing_tool_part(messages, &assistant, &part_id, |part| {
                         if let Part::Tool { state, .. } = part {
                             if state.status == ToolStatus::Running {
                                 state.metadata = crate::data::stringify_map(metadata.as_ref());
@@ -15828,7 +15846,9 @@ impl Store {
                 let trace = self.ingest_trace.borrow().is_some();
                 let settled = std::cell::Cell::new(false);
                 self.update_messages(&session, |messages| {
-                    with_tool_part(messages, &assistant, &part_id, |part| {
+                    // G-598 P2 — find-only: the ref's `editTool` drops
+                    // the event on a missing target (data.ts:446-453).
+                    with_existing_tool_part(messages, &assistant, &part_id, |part| {
                         if let Part::Tool { time, state, .. } = part {
                             if !state.status.settled() {
                                 state.status = if event.type_ == "session.tool.success" {
@@ -16384,27 +16404,164 @@ fn fetch_regresses_settled_part(local: &Message, fetched: &Message) -> bool {
 /// fetched id whose local copy is fresher keeps the LOCAL message;
 /// the result replaces the session's rows (local-only rows appended
 /// by the caller).
-fn prefer_fresher_local(fetched: Vec<Message>, local: &[Message]) -> Vec<Message> {
+///
+/// `merge_open_assistants` — G-598 P1 — is set by the session-open
+/// one-shot transcript fetch (`Ingest::MessagesSnapshot`): an OPEN
+/// local assistant message (`time.completed` is `None`) never loses
+/// its parts to a fetched copy, because the live event stream owns
+/// an open turn and the fetch can race the stream with a
+/// not-yet-projected copy (`content: []`) that would blank the body
+/// — the later `session.tool.*` events then find-or-create a NAMELESS
+/// part (no command block, no output). Such a message merges per
+/// part instead ([`merge_open_assistant`]). The resync / hydration
+/// wholesale paths (`set_messages`) keep the whole-copy rule: the
+/// ref's `message.sync` REPLACES the list there (data.ts:1628-1654)
+/// and the F2 replay contract's cleanup relies on the replace. In
+/// both modes SETTLED local messages keep the G-442 rule unchanged.
+fn prefer_fresher_local(
+    fetched: Vec<Message>,
+    local: &[Message],
+    merge_open_assistants: bool,
+) -> Vec<Message> {
     fetched
         .into_iter()
         .map(|message| {
-            local
-                .iter()
-                .find(|candidate| candidate.id() == message.id())
-                .filter(|candidate| {
-                    // G-442 (W9 + W15 residual): keep the local copy when
-                    // it is strictly fresher OR when the stamps tie and the
-                    // fetched copy would regress a settled tool part (a
-                    // torn mid-settle serialization — settles are
-                    // immutable, so the tie-break must not reopen one).
-                    local_is_fresher(candidate, &message)
+            let candidate = local.iter().find(|candidate| candidate.id() == message.id());
+            match candidate {
+                // G-598 P1 — an OPEN local assistant never loses its
+                // parts to the session-open fetch (the per-part merge).
+                Some(candidate) if merge_open_assistants && open_assistant(candidate) => {
+                    merge_open_assistant(candidate, &message)
+                }
+                // G-442 (W9 + W15 residual): keep the local copy when
+                // it is strictly fresher OR when the stamps tie and the
+                // fetched copy would regress a settled tool part (a
+                // torn mid-settle serialization — settles are
+                // immutable, so the tie-break must not reopen one).
+                Some(candidate)
+                    if local_is_fresher(candidate, &message)
                         || (stamps_tie(candidate, &message)
-                            && fetch_regresses_settled_part(candidate, &message))
-                })
-                .cloned()
-                .unwrap_or(message)
+                            && fetch_regresses_settled_part(candidate, &message)) =>
+                {
+                    candidate.clone()
+                }
+                _ => message,
+            }
         })
         .collect()
+}
+
+/// G-598 P1 — whether `message` is an assistant whose turn is still
+/// OPEN (no envelope completion): the live event stream owns its
+/// parts, so a fetched copy may not replace them wholesale.
+fn open_assistant(message: &Message) -> bool {
+    matches!(message, Message::Assistant { time, .. } if time.completed.is_none())
+}
+
+/// G-598 P1 — the slot identity that pairs a part between a local and
+/// a fetched copy: tool parts by id, text/reasoning parts by their
+/// ordinal within the kind (the port's positional part semantics —
+/// G-423's findLast targeting).
+#[derive(PartialEq)]
+enum PartSlot<'a> {
+    Tool(&'a str),
+    Text(usize),
+    Reasoning(usize),
+}
+
+/// The slot of the part at `index` (see [`PartSlot`]).
+fn part_slot(parts: &[Part], index: usize) -> PartSlot<'_> {
+    let ordinal = |is_kind: fn(&Part) -> bool| {
+        parts[..index].iter().filter(|candidate| is_kind(candidate)).count()
+    };
+    match &parts[index] {
+        Part::Tool { id, .. } => PartSlot::Tool(id),
+        Part::Text { .. } => PartSlot::Text(ordinal(|part| matches!(part, Part::Text { .. }))),
+        Part::Reasoning { .. } => {
+            PartSlot::Reasoning(ordinal(|part| matches!(part, Part::Reasoning { .. })))
+        }
+    }
+}
+
+/// The index of the part occupying `slot` in `parts` (if any).
+fn find_part_slot(parts: &[Part], slot: PartSlot<'_>) -> Option<usize> {
+    (0..parts.len()).find(|&index| part_slot(parts, index) == slot)
+}
+
+/// G-598 P1 — whether `candidate` strictly advances over `reference`:
+/// a settled part over an in-flight one, more text over less, a
+/// later completion stamp over an earlier one. Parts of different
+/// kinds never pair (matched by slot, never compared).
+fn part_advances_over(candidate: &Part, reference: &Part) -> bool {
+    match (candidate, reference) {
+        (Part::Text { text: a, time: ta }, Part::Text { text: b, time: tb })
+        | (Part::Reasoning { text: a, time: ta }, Part::Reasoning { text: b, time: tb }) => {
+            (ta.completed.is_some(), a.len(), ta.completed.unwrap_or(0))
+                > (tb.completed.is_some(), b.len(), tb.completed.unwrap_or(0))
+        }
+        (Part::Tool { time: ta, state: sa, .. }, Part::Tool { time: tb, state: sb, .. }) => {
+            (sa.status.settled(), ta.completed.unwrap_or(0))
+                > (sb.status.settled(), tb.completed.unwrap_or(0))
+        }
+        _ => false,
+    }
+}
+
+/// G-598 P1 — merge a fetched copy into an OPEN local assistant
+/// message. The local parts are never dropped: each slot-matched pair
+/// takes the more advanced copy ([`part_advances_over`]), every local
+/// part without a fetched counterpart survives, and a fetched copy
+/// that is a SUPERSET of the local parts (every local part matched by
+/// a counterpart at least as advanced) wins as a whole — the
+/// completed page's projection is authoritative there (the G-442
+/// hydration authority, vector 2). The envelope comes from the copy
+/// with the later completion stamps; a tie keeps the live copy.
+fn merge_open_assistant(local: &Message, fetched: &Message) -> Message {
+    let (Message::Assistant { parts: local_parts, .. }, Message::Assistant { parts: fetched_parts, .. }) =
+        (local, fetched)
+    else {
+        return fetched.clone();
+    };
+    // (1) A fetched superset wins as a whole.
+    let superset = local_parts.iter().enumerate().all(|(index, part)| {
+        find_part_slot(fetched_parts, part_slot(local_parts, index)).is_some_and(|other| {
+            !part_advances_over(part, &fetched_parts[other])
+        })
+    });
+    if superset {
+        return fetched.clone();
+    }
+    // (2) Per-part merge — the fetched order first (each slot-matched
+    // pair takes the more advanced copy), then every unmatched local
+    // part (never dropped).
+    let mut parts: Vec<Part> = Vec::with_capacity(fetched_parts.len() + local_parts.len());
+    for (index, fetched_part) in fetched_parts.iter().enumerate() {
+        let chosen = find_part_slot(local_parts, part_slot(fetched_parts, index)).map_or_else(
+            || fetched_part.clone(),
+            |other| {
+                if part_advances_over(fetched_part, &local_parts[other]) {
+                    fetched_part.clone()
+                } else {
+                    local_parts[other].clone()
+                }
+            },
+        );
+        parts.push(chosen);
+    }
+    for (index, local_part) in local_parts.iter().enumerate() {
+        if find_part_slot(fetched_parts, part_slot(local_parts, index)).is_none() {
+            parts.push(local_part.clone());
+        }
+    }
+    // (3) Envelope: the copy with the later completion stamps (the
+    // completed page's finish/tokens land whole); a tie keeps the
+    // live copy.
+    let mut merged =
+        if local_is_fresher(fetched, local) { fetched.clone() } else { local.clone() };
+    if let Message::Assistant { parts: slot, .. } = &mut merged {
+        *slot = parts;
+    }
+    merged
 }
 
 /// G-442 (W15 residual) — stamp equality (neither copy strictly later).
@@ -16673,6 +16830,16 @@ fn iso_timestamp(epoch_ms: u64) -> String {
 }
 
 /// Find or create a tool part by id on the assistant message.
+/// G-598 P2 — ONLY `session.tool.input.started` (the ref's
+/// `assistant.content.push({type: "tool", id, name, …})`,
+/// client/src/solid/data.ts:919-929) uses the create side: it is the
+/// one event that names a tool part. Every other `session.tool.*`
+/// event routes through [`with_existing_tool_part`] instead — the
+/// ref's `editTool` reducer drops the event when the assistant
+/// message or the tool part is missing (data.ts:446-453: a missing
+/// target means the row was never loaded or was evicted; the old
+/// find-or-create left a NAMELESS part with no command block and no
+/// output there).
 fn with_tool_part(
     messages: &mut Vec<Message>,
     assistant: &str,
@@ -16711,6 +16878,34 @@ fn with_tool_part(
             });
             parts.len() - 1
         });
+    mutate(&mut parts[target]);
+}
+
+/// G-598 P2 — the find-ONLY tool-part reducer for the events whose
+/// ref reducer is `editTool` (`client/src/solid/data.ts:446-453`):
+/// the part is looked up by id and the event is DROPPED when either
+/// the assistant message or the tool part is missing (no new part, no
+/// new message — a bogus row is never created). The mapped events:
+/// `session.tool.input.delta` / `.ended`, `session.tool.called`,
+/// `session.tool.progress`, `session.tool.success`,
+/// `session.tool.failed` (data.ts:930-981).
+fn with_existing_tool_part(
+    messages: &mut [Message],
+    assistant: &str,
+    part_id: &str,
+    mutate: impl FnOnce(&mut Part),
+) {
+    let Some(Message::Assistant { parts, .. }) =
+        messages.iter_mut().find(|message| message.id() == assistant)
+    else {
+        return;
+    };
+    let Some(target) = parts
+        .iter()
+        .position(|part| matches!(part, Part::Tool { id, .. } if id == part_id))
+    else {
+        return;
+    };
     mutate(&mut parts[target]);
 }
 
@@ -17306,6 +17501,349 @@ mod tests {
         };
         let Part::Tool { state, .. } = &parts[0] else { panic!("tool part") };
         assert_eq!(state.status, ToolStatus::Completed, "the tie keeps the settled local part");
+    }
+
+    /// G-598 (prove-first) — the session-open transcript snapshot must
+    /// not blank an in-flight assistant message. The one-shot fetch
+    /// that opens a session can land while the assistant's step is
+    /// still streaming: the server's not-yet-projected copy carries
+    /// `content: []` (the projector's row right after
+    /// `session.step.started`), and letting it replace the local
+    /// `[text, tool]` blanks the body — the later
+    /// `session.tool.called`/`success` events then go through
+    /// `with_tool_part`'s find-or-create and leave a NAMELESS part
+    /// (only `session.tool.input.started` sets the name; the ref's
+    /// stream reducers DROP those events on a missing target instead —
+    /// `client/src/solid/data.ts:446-459`). An OPEN local message
+    /// (`time.completed` is `None`) must keep its parts: DIVERGENCES
+    /// G-598 P1.
+    #[test]
+    fn g598_snapshot_keeps_open_assistant_parts() {
+        let store = Store::new(Runtime::new());
+        // The live stream builds the in-flight turn: text + a named
+        // running tool part.
+        store.ingest_all([
+            Ingest::Event(BusEvent::new(
+                "session.step.started",
+                serde_json::json!({
+                    "sessionID": "s1", "assistantMessageID": "a1",
+                    "agent": "build", "model": {"providerID": "p", "id": "m"},
+                    "started": 1000
+                }),
+            )),
+            Ingest::Event(BusEvent::new(
+                "session.text.started",
+                serde_json::json!({ "sessionID": "s1", "assistantMessageID": "a1" }),
+            )),
+            Ingest::Event(BusEvent::new(
+                "session.text.delta",
+                serde_json::json!({
+                    "sessionID": "s1", "assistantMessageID": "a1",
+                    "delta": "Running the test suite first."
+                }),
+            )),
+            Ingest::Event(BusEvent::new(
+                "session.tool.input.started",
+                serde_json::json!({
+                    "sessionID": "s1", "assistantMessageID": "a1",
+                    "id": "t1", "name": "bash"
+                }),
+            )),
+        ]);
+        // The session-open fetch lands mid-stream: the projector's row
+        // of the SAME assistant message carries `content: []` and no
+        // completion stamps anywhere (unsettled both sides).
+        store.ingest_all([Ingest::MessagesSnapshot {
+            session_id: "s1".to_owned(),
+            messages: vec![
+                Message::User {
+                    id: "msg_u1".into(),
+                    text: "hello".into(),
+                    created: 999,
+                    files: Vec::new(),
+                },
+                Message::Assistant {
+                    id: "a1".into(),
+                    agent: "build".into(),
+                    model: "p/m".into(),
+                    parts: Vec::new(),
+                    finish: None,
+                    error: None,
+                    time: PartTime { created: Some(1000), completed: None, streamed: None },
+                    tokens: None,
+                    usage_total: None,
+                    retry: None,
+                    cache_read: None,
+                },
+            ],
+        }]);
+        // The tool runs server-side; its events arrive after the fetch.
+        store.ingest_all([
+            Ingest::Event(BusEvent::new(
+                "session.tool.called",
+                serde_json::json!({
+                    "sessionID": "s1", "assistantMessageID": "a1", "id": "t1",
+                    "input": {"command": "cargo test"}
+                }),
+            )),
+            Ingest::Event(BusEvent::new(
+                "session.tool.success",
+                serde_json::json!({
+                    "sessionID": "s1", "assistantMessageID": "a1", "id": "t1",
+                    "content": [{"type": "text", "text": "test result: ok. 3 passed"}]
+                }),
+            )),
+        ]);
+        let messages = store.messages("s1");
+        let Some(Message::Assistant { parts, .. }) =
+            messages.iter().find(|message| message.id() == "a1")
+        else {
+            panic!("assistant missing");
+        };
+        let text = parts.iter().find_map(|part| match part {
+            Part::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            text.as_deref(),
+            Some("Running the test suite first."),
+            "the in-flight text part must survive the snapshot (G-598 P1)"
+        );
+        let tool = parts.iter().find_map(|part| match part {
+            Part::Tool { id, name, state, .. } if id == "t1" => {
+                Some((name.clone(), state.status, state.output.clone()))
+            }
+            _ => None,
+        });
+        let Some((name, status, output)) = tool else {
+            panic!("the tool part t1 must survive the snapshot (G-598 P1)");
+        };
+        assert_eq!(
+            name, "bash",
+            "the name set by session.tool.input.started must survive (G-598 P1)"
+        );
+        assert_eq!(status, ToolStatus::Completed);
+        assert_eq!(output.as_deref(), Some("test result: ok. 3 passed"));
+    }
+
+    /// G-598 P1 vector 2 — a fetched copy that is a SUPERSET of the
+    /// open local message's parts (every local part matched by a
+    /// counterpart at least as advanced) wins as a whole: the page's
+    /// completed projection is authoritative.
+    #[test]
+    fn g598_snapshot_superset_fetched_wins_whole() {
+        let store = Store::new(Runtime::new());
+        // The local in-flight turn: text "Hel" + a running tool part.
+        store.ingest_all([
+            Ingest::Event(BusEvent::new(
+                "session.step.started",
+                serde_json::json!({
+                    "sessionID": "s1", "assistantMessageID": "a1",
+                    "agent": "build", "model": {"providerID": "p", "id": "m"},
+                    "started": 1000
+                }),
+            )),
+            Ingest::Event(BusEvent::new(
+                "session.text.started",
+                serde_json::json!({ "sessionID": "s1", "assistantMessageID": "a1" }),
+            )),
+            Ingest::Event(BusEvent::new(
+                "session.text.delta",
+                serde_json::json!({ "sessionID": "s1", "assistantMessageID": "a1", "delta": "Hel" }),
+            )),
+            Ingest::Event(BusEvent::new(
+                "session.tool.input.started",
+                serde_json::json!({ "sessionID": "s1", "assistantMessageID": "a1", "id": "t1", "name": "bash" }),
+            )),
+        ]);
+        // The fetched page: the completed projection (settled text,
+        // settled tool).
+        store.ingest_all([Ingest::MessagesSnapshot {
+            session_id: "s1".to_owned(),
+            messages: vec![Message::Assistant {
+                id: "a1".into(),
+                agent: "build".into(),
+                model: "p/m".into(),
+                parts: vec![
+                    Part::Text {
+                        text: "Hello".into(),
+                        time: PartTime { created: Some(1000), completed: Some(199), streamed: None },
+                    },
+                    Part::Tool {
+                        id: "t1".into(),
+                        name: "bash".into(),
+                        time: PartTime { created: Some(1000), completed: Some(199), streamed: None },
+                        state: ToolState {
+                            status: ToolStatus::Completed,
+                            output: Some("done".into()),
+                            ..ToolState::default()
+                        },
+                    },
+                ],
+                finish: Some("stop".into()),
+                error: None,
+                time: PartTime { created: Some(1000), completed: Some(199), streamed: None },
+                tokens: None,
+                usage_total: None,
+                retry: None,
+                cache_read: None,
+            }],
+        }]);
+        let messages = store.messages("s1");
+        let Message::Assistant { parts, time, .. } =
+            messages.iter().find(|message| message.id() == "a1").expect("assistant")
+        else {
+            panic!("assistant kept");
+        };
+        assert_eq!(
+            parts,
+            &vec![
+                Part::Text {
+                    text: "Hello".into(),
+                    time: PartTime { created: Some(1000), completed: Some(199), streamed: None },
+                },
+                Part::Tool {
+                    id: "t1".into(),
+                    name: "bash".into(),
+                    time: PartTime { created: Some(1000), completed: Some(199), streamed: None },
+                    state: ToolState {
+                        status: ToolStatus::Completed,
+                        output: Some("done".into()),
+                        ..ToolState::default()
+                    },
+                },
+            ],
+            "the fetched superset wins as a whole (vector 2)"
+        );
+        assert_eq!(time.completed, Some(199), "the completed page's envelope lands whole");
+    }
+
+    /// G-598 P1 vector 3 — a fetched copy that is NOT a superset (the
+    /// local tool part has no fetched counterpart) merges per part:
+    /// the more advanced fetched text wins AND the local tool part
+    /// survives (never dropped).
+    #[test]
+    fn g598_snapshot_partial_page_merges_per_part() {
+        let store = Store::new(Runtime::new());
+        store.ingest_all([
+            Ingest::Event(BusEvent::new(
+                "session.step.started",
+                serde_json::json!({
+                    "sessionID": "s1", "assistantMessageID": "a1",
+                    "agent": "build", "model": {"providerID": "p", "id": "m"},
+                    "started": 1000
+                }),
+            )),
+            Ingest::Event(BusEvent::new(
+                "session.text.started",
+                serde_json::json!({ "sessionID": "s1", "assistantMessageID": "a1" }),
+            )),
+            Ingest::Event(BusEvent::new(
+                "session.text.delta",
+                serde_json::json!({ "sessionID": "s1", "assistantMessageID": "a1", "delta": "Hel" }),
+            )),
+            Ingest::Event(BusEvent::new(
+                "session.tool.input.started",
+                serde_json::json!({ "sessionID": "s1", "assistantMessageID": "a1", "id": "t1", "name": "bash" }),
+            )),
+        ]);
+        // The fetched page carries only the settled text — the turn's
+        // tool part is absent (serialized before the tool ran).
+        store.ingest_all([Ingest::MessagesSnapshot {
+            session_id: "s1".to_owned(),
+            messages: vec![Message::Assistant {
+                id: "a1".into(),
+                agent: "build".into(),
+                model: "p/m".into(),
+                parts: vec![Part::Text {
+                    text: "Hello".into(),
+                    time: PartTime { created: Some(1000), completed: Some(199), streamed: None },
+                }],
+                finish: None,
+                error: None,
+                time: PartTime { created: Some(1000), completed: None, streamed: None },
+                tokens: None,
+                usage_total: None,
+                retry: None,
+                cache_read: None,
+            }],
+        }]);
+        let messages = store.messages("s1");
+        let Message::Assistant { parts, .. } =
+            messages.iter().find(|message| message.id() == "a1").expect("assistant")
+        else {
+            panic!("assistant kept");
+        };
+        assert_eq!(parts.len(), 2, "the settled text AND the local tool part (vector 3)");
+        assert_eq!(parts[0], Part::Text {
+            text: "Hello".into(),
+            time: PartTime { created: Some(1000), completed: Some(199), streamed: None },
+        });
+        let Part::Tool { name, state, .. } = &parts[1] else { panic!("tool part kept") };
+        assert_eq!(name, "bash");
+        assert_eq!(state.status, ToolStatus::Streaming, "the local in-flight tool state stands");
+    }
+
+    /// G-598 P2 — the orphan tool events create NOTHING: the ref's
+    /// `editTool` reducer (client/src/solid/data.ts:446-453) drops an
+    /// event whose assistant message or tool part is missing (a
+    /// missing target means the row was never loaded or was evicted);
+    /// the old find-or-create left a NAMELESS part with no command
+    /// block and no output. `session.tool.input.started` (the
+    /// `content.push` with the name, data.ts:919-929) remains the only
+    /// creator.
+    #[test]
+    fn g598_orphan_tool_events_create_nothing() {
+        let store = Store::new(Runtime::new());
+        store.ingest_all([
+            Ingest::Event(BusEvent::new(
+                "session.tool.called",
+                serde_json::json!({
+                    "sessionID": "s1", "assistantMessageID": "a1", "id": "t1",
+                    "input": {"command": "cargo test"}
+                }),
+            )),
+            Ingest::Event(BusEvent::new(
+                "session.tool.success",
+                serde_json::json!({
+                    "sessionID": "s1", "assistantMessageID": "a1", "id": "t1",
+                    "content": [{"type": "text", "text": "done"}]
+                }),
+            )),
+            Ingest::Event(BusEvent::new(
+                "session.tool.failed",
+                serde_json::json!({
+                    "sessionID": "s1", "assistantMessageID": "a2", "id": "t2",
+                    "error": {"message": "boom"}
+                }),
+            )),
+        ]);
+        assert!(
+            store.messages("s1").is_empty(),
+            "no assistant message, no part (the events drop on the missing target)"
+        );
+        // The message exists but the part does not: still nothing.
+        store.ingest_all([Ingest::Event(BusEvent::new(
+            "session.step.started",
+            serde_json::json!({
+                "sessionID": "s1", "assistantMessageID": "a3",
+                "agent": "build", "model": {"providerID": "p", "id": "m"}
+            }),
+        ))]);
+        store.ingest_all([Ingest::Event(BusEvent::new(
+            "session.tool.called",
+            serde_json::json!({
+                "sessionID": "s1", "assistantMessageID": "a3", "id": "t9",
+                "input": {"command": "cargo test"}
+            }),
+        ))]);
+        let messages = store.messages("s1");
+        assert_eq!(messages.len(), 1, "the step's message only — no part was created");
+        let Message::Assistant { parts, .. } = &messages[0] else { panic!("assistant") };
+        assert!(
+            parts.is_empty(),
+            "the orphan tool.called created no part (only tool.input.started creates)"
+        );
     }
 
     /// G-200① — the `session.viewed` ack (session-tabs.tsx:209-242):
