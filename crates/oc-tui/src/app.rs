@@ -54,7 +54,7 @@ use crate::components::footer::{FooterTheme, FooterView};
 use crate::components::session_tabs::AdaptiveLayout;
 use crate::data::{Connection, HttpResync, Ingest};
 use crate::input_term::{KeyPipeline, TermEvent};
-use crate::keymap::{KeyStroke, Keymap, ManualClock, Outcome, StoreClock};
+use crate::keymap::{DispatchClock, KeyStroke, Keymap, ManualClock, Outcome};
 use crate::render::color_mode::{self, ColorMode};
 use crate::render::Frame;
 use crate::store::{Focus, Route, Store};
@@ -94,15 +94,6 @@ pub struct App {
     /// multi-click counter's "same renderable" gate,
     /// renderer.ts:4981 `renderable.num === last.renderableId`).
     selection_last_region: Option<crate::store::SelectableRegionKind>,
-    /// G-596 — the multi-click window's clock override for unit tests
-    /// (pin the sampled instant); `None` = the live path samples the
-    /// real wall clock at dispatch. The sample must NOT ride the
-    /// store clock: `advance_clock` only moves at the run loop's
-    /// tick cadence (100 ms or more), so a store-clock sample
-    /// under-counts a press interval by up to one tick spacing under
-    /// load and fires double/triple-click classifications the ref
-    /// (which reads the real clock at dispatch) would not.
-    selection_clock_override: Option<u64>,
     /// TUI-16 — the last drawn frame (the selection's text source).
     pub last_frame: Option<crate::render::Frame>,
     /// TUI-16 — `terminal.copy` (select/manual).
@@ -239,7 +230,6 @@ impl App {
             selection_last_press: None,
             selection_click_count: 0,
             selection_last_region: None,
-            selection_clock_override: None,
             last_frame: None,
             copy_behavior: crate::config::CopyBehavior::default(),
             keymap: Keymap::new(),
@@ -575,6 +565,15 @@ impl App {
         }
     }
 
+    /// G-596/G-602/G-603 — the dispatch-time clock helper: the pin
+    /// lives on the STORE (`dispatch_clock_override`, one shared
+    /// injectable cell) so the dispatcher's store-only call sites and
+    /// the store's toast API read the SAME pin the App does; see
+    /// [`App::dispatch_now_ms`].
+    fn dispatch_now_ms(&self) -> u64 {
+        self.store.dispatch_now_ms()
+    }
+
     /// G-596 — the multi-click window's clock sample: the DISPATCH
     /// time, never the tick-sampled store time. The ref reads the
     /// real clock at dispatch (`nextClickBehavior`,
@@ -583,9 +582,11 @@ impl App {
     /// the run loop's tick block calls `advance_clock` (>= 100 ms
     /// cadence), so under load it under-counts a press interval by
     /// up to one tick spacing and arms double/triple-clicks the ref
-    /// would not. The override is the unit tests' injectable pin.
+    /// would not. The override is the unit tests' injectable pin —
+    /// the SAME single pin every dispatch-time read of G-602/G-603
+    /// shares (one pin, never two that can disagree).
     fn selection_dispatch_now_ms(&self) -> u64 {
-        self.selection_clock_override.unwrap_or_else(system_now_ms)
+        self.dispatch_now_ms()
     }
 
     /// G-457 — the multi-click count for one left press (the
@@ -783,7 +784,13 @@ impl App {
                     });
                     let paused = self.store.toasts().is_paused();
                     if inside != paused {
-                        self.store.toast_set_paused(inside, self.store.clock());
+                        // G-603(4) — the ref's `pause`/`resume` read
+                        // `Date.now()` (ui/toast.tsx:171-174): the
+                        // countdown's remaining must be sampled on
+                        // the DISPATCH clock, never the tick clock
+                        // (a tick lag shifts `remaining` by up to one
+                        // tick).
+                        self.store.toast_set_paused(inside, self.dispatch_now_ms());
                         self.store.request_redraw();
                     }
                 }
@@ -1040,7 +1047,9 @@ impl App {
                     });
                     let paused = self.store.toasts().is_paused();
                     if inside != paused {
-                        self.store.toast_set_paused(inside, self.store.clock());
+                        // G-603(4) — the same dispatch-clock rule as
+                        // the motion arm above (ui/toast.tsx:171-174).
+                        self.store.toast_set_paused(inside, self.dispatch_now_ms());
                         self.store.request_redraw();
                     }
                     if inside {
@@ -1852,10 +1861,19 @@ impl App {
                 // selects the model; the default reproduces the
                 // 3-rows-a-notch line scroll. The event's arrival
                 // time feeds the streak (the input stream carries no wheel
-                // timestamps — `Date.now()` at `tick` in the ref).
-                // G-457 rework: the STORE clock (the live time base;
-                // `self.clock` only advances in unit tests).
-                let now_ms = i64::try_from(self.store.clock()).unwrap_or(0);
+                // timestamps — `Date.now()` at `tick` in the ref,
+                // ScrollBox.ts:549-550).
+                // G-602 (the G-596 domain, wheel edition): the streak's
+                // time base is the DISPATCH clock — the ref samples
+                // `Date.now()` at wheel dispatch. The G-457 r2 rework
+                // read the STORE clock ("the live time base"), but
+                // that clock only moves on the run loop's ticks
+                // (>= 100 ms), so a real 20 ms burst reads dt = 0
+                // (coalesced, base step) or dt ~= 100 — the
+                // acceleration is INERT. The dispatch pin's scripted
+                // cadence drives the streak; the model itself is
+                // unchanged (scroll_accel.rs stays byte-identical).
+                let now_ms = i64::try_from(self.dispatch_now_ms()).unwrap_or(0);
                 let step = self.store.wheel_step(now_ms);
                 let delta = if down { step } else { -step };
                 // A modal select's option window scrolls WITHOUT
@@ -2038,7 +2056,15 @@ impl App {
             closed: closed.to_owned(),
             target,
             x: col,
-            expires_ms: self.store.clock().saturating_add(crate::store::MOUSE_CLOSE_HOLD_MS),
+            // G-603(3) — the close-hold arm samples the DISPATCH
+            // clock (the ref's `setTimeout(releaseCloseHold, 5000)`
+            // arms a REAL timer at the press, session-tabs.tsx:
+            // 1489-1490); the expiry POLL keeps the store clock
+            // (store.rs's lazy `close_hold` read — it converges to
+            // real time at each tick).
+            expires_ms: self
+                .dispatch_now_ms()
+                .saturating_add(crate::store::MOUSE_CLOSE_HOLD_MS),
         });
     }
 
@@ -2259,7 +2285,7 @@ impl App {
             // rebound), unbound strokes are consumed — the page
             // carries no composer.
             if let Outcome::Command { command, args } =
-                self.keymap.lookup(stroke.clone(), &StoreClock(&self.store))
+                self.keymap.lookup(stroke.clone(), &DispatchClock(&self.store))
             {
                 let dispatch = self.dispatcher.dispatch(&self.store, &command, args.as_deref());
                 if let Dispatch::ServerPending(reason) = dispatch {
@@ -2354,7 +2380,7 @@ impl App {
     /// back to the session pane). Every other unbound stroke is
     /// consumed — the panel never types into the composer under it.
     fn stroke_in_panel(&mut self, stroke: &KeyStroke) {
-        match self.keymap.lookup(stroke.clone(), &StoreClock(&self.store)) {
+        match self.keymap.lookup(stroke.clone(), &DispatchClock(&self.store)) {
             Outcome::Command { command, .. } if command == "app.exit" => {
                 // The exit chord still exits from the panel's scope
                 // (the ref's global keymap keeps the base chords over
@@ -2401,7 +2427,7 @@ impl App {
     /// `<leader>q`) still exit.
     fn stroke_in_diff(&mut self, stroke: &KeyStroke) {
         if let Outcome::Command { command, args } =
-            self.keymap.lookup(stroke.clone(), &StoreClock(&self.store))
+            self.keymap.lookup(stroke.clone(), &DispatchClock(&self.store))
         {
             if command == "app.exit" {
                 if stroke.ctrl && !stroke.alt && stroke.key == "d" {
@@ -2431,7 +2457,7 @@ impl App {
     /// unmounted, nothing types.
     fn stroke_in_picker(&mut self, stroke: KeyStroke) {
         if let Outcome::Command { command, args } =
-            self.keymap.lookup(stroke, &StoreClock(&self.store))
+            self.keymap.lookup(stroke, &DispatchClock(&self.store))
         {
             let dispatch = self.dispatcher.dispatch(&self.store, &command, args.as_deref());
             if let Dispatch::ServerPending(reason) = dispatch {
@@ -2726,7 +2752,7 @@ impl App {
         let outcome = handle_dialog_key(
             &self.store,
             &mut keymap,
-            &StoreClock(&self.store),
+            &DispatchClock(&self.store),
             stroke,
             self.size,
         );
@@ -3006,7 +3032,7 @@ impl App {
             if had_pending && queue_live {
                 self.keymap.set_command_enabled("app.exit", false);
             }
-            match self.keymap.lookup_base(stroke.clone(), &StoreClock(&self.store)) {
+            match self.keymap.lookup_base(stroke.clone(), &DispatchClock(&self.store)) {
                 Outcome::Command { command, .. } if command == "app.exit" => {
                     self.request_exit();
                     return;
@@ -3046,7 +3072,7 @@ impl App {
             if had_pending && queue_live {
                 self.keymap.set_command_enabled("app.exit", false);
             }
-            match self.keymap.lookup_base(stroke.clone(), &StoreClock(&self.store)) {
+            match self.keymap.lookup_base(stroke.clone(), &DispatchClock(&self.store)) {
                 Outcome::Command { command, .. } if command == "app.exit" => {
                     self.request_exit();
                     return;
@@ -3137,7 +3163,7 @@ impl App {
         //    is focused): editing chords resolve as input.* commands,
         //    everything else falls to base.
         if let Outcome::Command { command, args } =
-            self.keymap.lookup(stroke.clone(), &StoreClock(&self.store))
+            self.keymap.lookup(stroke.clone(), &DispatchClock(&self.store))
         {
             if command == "app.exit" {
                 self.request_exit();
@@ -11716,9 +11742,7 @@ pub async fn run_with_size(
 }
 
 fn system_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0))
+    crate::store::system_now_ms()
 }
 
 /// The live input reader's stop handle (SA-F13 — one reader per
@@ -14826,22 +14850,28 @@ mod core_interaction_tests {
         assert!(app.exit_requested, "G-103: the empty queue exits via app.exit");
     }
 
-    /// G-463 — chord expiry rides the STORE clock. `App.clock`
-    /// (`ManualClock`) never moves in production, so a pending leader
-    /// whose deadline passed STORE-side must still expire: the tail
-    /// stroke types into the composer instead of firing the chord
-    /// (the G-457 r2 frozen-clock class, keymap read-point edition).
+    /// G-463/G-603 — chord expiry rides the DISPATCH clock (the one
+    /// shared pin; `App.clock` (`ManualClock`) never moves in
+    /// production and the store clock is tick-sampled — the G-603
+    /// fix moved the keymap's expiry read to the dispatch clock, the
+    /// ref's real `setTimeout` domain): a pending leader whose
+    /// deadline passed in real time must still expire, and the tail
+    /// stroke types into the composer instead of firing the chord.
+    /// The store clock advancing PAST the deadline changes nothing
+    /// (the dispatch domain never reads it).
     #[test]
-    fn leader_chord_expires_on_store_clock_only() {
+    fn leader_chord_expires_on_dispatch_clock_only() {
         let mut app = App::new((80, 24));
         app.store.open_tab("s1", Some("S".to_owned()));
         app.store.select_tab("s1");
+        // The dispatch clock at the leader press.
+        app.store.set_dispatch_clock_override(Some(10_000));
         app.press("ctrl+x");
-        // ONLY the store clock advances — the production shape (the
-        // pump ticks `store.advance_clock(system_now_ms)`; the manual
-        // clock stays frozen at 0). Pre-G-463 this kept the chord
+        // 2001 ms later on the DISPATCH clock — the production shape
+        // (the ref's `setTimeout(clearPendingSequence, 2000)` fires in
+        // real time). Pre-G-463 the frozen ManualClock kept the chord
         // armed forever and `l` opened the session dialog.
-        app.store.advance_clock(crate::keymap::LEADER_TIMEOUT_MS + 1);
+        app.store.set_dispatch_clock_override(Some(10_000 + crate::keymap::LEADER_TIMEOUT_MS + 1));
         app.press("l");
         assert_eq!(
             app.store.dialogs().len(),
@@ -14849,6 +14879,26 @@ mod core_interaction_tests {
             "the expired chord never opens the session dialog"
         );
         assert_eq!(app.store.prompt_draft("s1").text, "l", "the tail types into the composer");
+        // The store clock moving past the deadline is invisible to the
+        // dispatch domain (the G-603 discriminator: the OLD wiring
+        // expired on exactly this advance): the leader pressed at
+        // dispatch 30_000, the store clock advanced 2001 ms, the tail
+        // key 1999 ms later on the DISPATCH clock still fires the
+        // chord.
+        app.store.set_dispatch_clock_override(Some(30_000));
+        app.press("ctrl+x");
+        app.store.advance_clock(crate::keymap::LEADER_TIMEOUT_MS + 1);
+        app.store.set_dispatch_clock_override(Some(30_000 + crate::keymap::LEADER_TIMEOUT_MS - 1));
+        app.press("l");
+        assert!(
+            app.store.dialogs().len() > 0,
+            "the 1999 ms chord fires despite the store clock's advance"
+        );
+        assert_eq!(
+            app.store.prompt_draft("s1").text,
+            "l",
+            "the fired chord consumed the tail key (the draft keeps the first half's tail)"
+        );
     }
 
     /// G-103 — the shared `<leader>q` chord (keybind.ts:48 vs :131):
@@ -17157,10 +17207,10 @@ fn multiclick_window_reads_the_dispatch_clock() {
     // Delta 500 — the window's inclusive edge: the count continues
     // while the store clock jumps 90 s PAST both instants (the old
     // domain measured this pair 90,000 ms apart and restarted it).
-    app.selection_clock_override = Some(10_000);
+    app.store.set_dispatch_clock_override(Some(10_000));
     press(&mut app, 10, 3);
     app.store.advance_clock(100_000);
-    app.selection_clock_override = Some(10_500);
+    app.store.set_dispatch_clock_override(Some(10_500));
     press(&mut app, 10, 3);
     assert_eq!(
         app.selection_click_count, 2,
@@ -17169,9 +17219,9 @@ fn multiclick_window_reads_the_dispatch_clock() {
     // Delta 501 — one past the edge: the count restarts while the
     // store clock sits at its tick (the old domain measured delta 0
     // and classified a rapid pair).
-    app.selection_clock_override = Some(20_000);
+    app.store.set_dispatch_clock_override(Some(20_000));
     press(&mut app, 10, 3);
-    app.selection_clock_override = Some(20_501);
+    app.store.set_dispatch_clock_override(Some(20_501));
     press(&mut app, 10, 3);
     assert_eq!(
         app.selection_click_count, 1,
@@ -17181,14 +17231,378 @@ fn multiclick_window_reads_the_dispatch_clock() {
     // store tick between two dispatch-pinned presses 400 ms apart
     // must not break the genuine rapid pair.
     let mut app = selection_app();
-    app.selection_clock_override = Some(30_000);
+    app.store.set_dispatch_clock_override(Some(30_000));
     press(&mut app, 10, 3);
     app.store.advance_clock(40_000);
-    app.selection_clock_override = Some(30_400);
+    app.store.set_dispatch_clock_override(Some(30_400));
     press(&mut app, 10, 3);
     assert_eq!(
         app.selection_click_count, 2,
         "a 10 s store tick must not break a genuine 400 ms rapid pair"
+    );
+}
+
+// -- G-602/G-603: the dispatch-time clock legs ----------------------------
+//
+// Every leg runs the REAL dispatch path (mouse_event / press / the
+// store's toast API) with the one shared pin scripted: the GREEN
+// legs carry the real-time cadence (the ref's `Date.now()` domain),
+// the RED legs wire the pin to the STORE CLOCK's stale tick samples
+// — the pre-fix domain — and assert the pre-fix OUTCOME (the
+// boundary the register documents). The pairs discriminate in both
+// directions (the G-596 lane's precedent).
+
+/// WP1 (G-602) GREEN — the wheel streak's time base is the DISPATCH
+/// clock: a scripted 20 ms × 12 burst (the store clock frozen, then
+/// jumping 90 s mid-burst — invisible) drives the ref's sequence
+/// (first 1, then >= 4 each; total >= 40 — the mirrored model's 49.8
+/// rows on 12 notches, whole-row rounded).
+#[test]
+fn wheel_acceleration_reads_the_dispatch_clock() {
+    let mut app = App::new((80, 24));
+    app.store.open_tab("s1", Some("S".to_owned()));
+    app.store.select_tab("s1");
+    app.store.settings_snapshot_set("scroll.acceleration", "true");
+    app.store
+        .replace_dialog(crate::store::DialogKind::CommandPalette, crate::store::DialogSize::Medium);
+    let window = |app: &App| app.store.top_dialog().map(|entry| entry.select.scroll).unwrap_or(0);
+    let mut steps = Vec::with_capacity(12);
+    let mut now = 10_000u64;
+    for index in 0..12 {
+        app.store.set_dispatch_clock_override(Some(now));
+        let before = window(&app);
+        app.mouse_event(&mouse(crate::input_term::MouseEventKind::ScrollDown, 40, 15));
+        let after = window(&app);
+        steps.push(after.saturating_sub(before));
+        // Mid-burst, the store clock FROZEN until here, then a 90 s
+        // JUMP — the streak must not see either (the pre-fix domain
+        // read exactly this clock and stayed flat).
+        if index == 5 {
+            app.store.advance_clock(90_000);
+        }
+        now += 20;
+    }
+    assert_eq!(steps[0], 1, "the streak's first event is the base step: {steps:?}");
+    assert!(
+        steps[1..].iter().all(|step| *step >= 4),
+        "every later notch ramps (20 ms -> multiplier ~4.4): {steps:?}"
+    );
+    let total: usize = steps.iter().sum();
+    assert!(total >= 40, "the ref sequence's total (>= 40 rows): {steps:?}");
+}
+
+/// WP1 (G-602) RED — the pre-fix behaviour, reproduced through the
+/// pin: wired to the FROZEN store clock (the tick-quantized domain
+/// the pre-fix wheel read), the same 12-notch burst reads dt = 0 on
+/// every event — 12-13 rows, the register's inert acceleration (the
+/// PTY field test's 10-vs-10 rows at the binary level).
+#[test]
+fn wheel_acceleration_store_clock_pin_reproduces_the_inert_burst() {
+    let mut app = App::new((80, 24));
+    app.store.open_tab("s1", Some("S".to_owned()));
+    app.store.select_tab("s1");
+    app.store.settings_snapshot_set("scroll.acceleration", "true");
+    app.store
+        .replace_dialog(crate::store::DialogKind::CommandPalette, crate::store::DialogSize::Medium);
+    let window = |app: &App| app.store.top_dialog().map(|entry| entry.select.scroll).unwrap_or(0);
+    // The pin returns the frozen store clock's value for every event
+    // (all notches land inside ONE tick on the pre-fix domain).
+    app.store.set_dispatch_clock_override(Some(0));
+    let before = window(&app);
+    for _ in 0..12 {
+        app.mouse_event(&mouse(crate::input_term::MouseEventKind::ScrollDown, 40, 15));
+    }
+    let rows = window(&app).saturating_sub(before);
+    assert!(
+        (12..=13).contains(&rows),
+        "the store-clock domain scrolls {rows} rows (the register's 12.6): the burst is inert"
+    );
+}
+
+/// WP2 (a) GREEN — the leader window is bounded by the dispatch
+/// clock: a chord key 1950 ms after the leader completes, one at
+/// 2050 ms does not (the ref's real `setTimeout` boundary).
+#[test]
+fn leader_chord_boundary_1950_and_2050_on_the_dispatch_clock() {
+    let mut app = App::new((80, 24));
+    app.store.open_tab("s1", Some("S".to_owned()));
+    app.store.select_tab("s1");
+    // 1950 ms — inside the 2000 ms window: the chord fires.
+    app.store.set_dispatch_clock_override(Some(10_000));
+    app.press("ctrl+x");
+    app.store.set_dispatch_clock_override(Some(11_950));
+    app.press("l");
+    assert!(
+        app.store.dialogs().len() > 0,
+        "the 1950 ms chord completes (the ref accepts it)"
+    );
+    app.store.clear_dialogs();
+    // 2050 ms — one tick past the boundary: the chord expired, the
+    // tail types into the composer.
+    app.store.set_dispatch_clock_override(Some(20_000));
+    app.press("ctrl+x");
+    app.store.set_dispatch_clock_override(Some(22_050));
+    app.press("l");
+    assert!(
+        app.store.dialogs().is_empty(),
+        "the 2050 ms chord expired (the ref rejects it)"
+    );
+    assert_eq!(app.store.prompt_draft("s1").text, "l", "the tail types into the composer");
+}
+
+/// WP2 (a) RED — the pre-fix behaviour, reproduced through the pin:
+/// the leader lands 100 ms AFTER a tick sample (pin 9_900 at real
+/// 10_000); the tail 1951 ms later in real time lands on the NEXT
+/// fresh tick (pin 11_901 at real 11_951) — the tick-sampled
+/// interval reads 2001 ms and the 1951 ms chord is REJECTED where
+/// the ref accepts it (the register's (1) impact, both directions).
+#[test]
+fn leader_chord_store_clock_samples_reject_a_1950_ms_chord() {
+    let mut app = App::new((80, 24));
+    app.store.open_tab("s1", Some("S".to_owned()));
+    app.store.select_tab("s1");
+    app.store.set_dispatch_clock_override(Some(9_900));
+    app.store.advance_clock(9_900);
+    app.press("ctrl+x");
+    // The next tick sample is 2001 ms after the leader's sample,
+    // while the REAL interval is 1951 ms.
+    app.store.set_dispatch_clock_override(Some(11_901));
+    app.store.advance_clock(11_901);
+    app.press("l");
+    assert!(
+        app.store.dialogs().is_empty(),
+        "the tick-sampled interval (2001 ms) rejected the 1951 ms chord"
+    );
+    assert_eq!(app.store.prompt_draft("s1").text, "l", "the rejected tail types into the composer");
+}
+
+/// WP2 (b) GREEN — the interrupt arm's 5 s window is bounded by the
+/// dispatch clock, end to end through the dispatcher (`escape` →
+/// session.interrupt): a second press at 4950 ms FIRES, one at
+/// 5050 ms re-arms.
+#[test]
+fn interrupt_arm_boundary_4950_and_5050_on_the_dispatch_clock() {
+    let mut app = App::new((80, 24));
+    app.store.open_tab("s1", Some("S".to_owned()));
+    app.store.select_tab("s1");
+    app.store.ingest_all([crate::data::Ingest::Event(crate::data::BusEvent::new(
+        "session.execution.started",
+        serde_json::json!({ "sessionID": "s1" }),
+    ))]);
+    let sink = std::rc::Rc::new(crate::store::RecordingInterruptSink::default());
+    app.store.set_interrupt_sink(sink.clone());
+    // 4950 ms — inside the 5 s window: the second press fires.
+    app.store.set_dispatch_clock_override(Some(10_000));
+    app.press("escape");
+    app.store.set_dispatch_clock_override(Some(14_950));
+    app.press("escape");
+    assert_eq!(*sink.calls.borrow(), vec!["s1".to_owned()], "the 4950 ms pair fires");
+    // 5050 ms — past the window: the second press re-arms instead.
+    app.store.set_dispatch_clock_override(Some(30_000));
+    app.press("escape");
+    app.store.set_dispatch_clock_override(Some(35_050));
+    app.press("escape");
+    assert_eq!(
+        sink.calls.borrow().len(),
+        1,
+        "the 5050 ms pair re-arms (the expired arm never fires)"
+    );
+}
+
+/// WP2 (b) RED — the pre-fix behaviour, reproduced through the pin:
+/// the first press lands 100 ms AFTER a tick sample (pin 9_900 at
+/// real 10_000 — the arm anchors expires = 9_900 + 5_000); the
+/// second press 4950 ms later in real time reads the FRESH tick
+/// (14_950 >= 14_900) — the pair RE-ARMS where the ref fires it.
+#[test]
+fn interrupt_arm_store_clock_samples_re_arm_a_4950_ms_pair() {
+    let mut app = App::new((80, 24));
+    app.store.open_tab("s1", Some("S".to_owned()));
+    app.store.select_tab("s1");
+    app.store.ingest_all([crate::data::Ingest::Event(crate::data::BusEvent::new(
+        "session.execution.started",
+        serde_json::json!({ "sessionID": "s1" }),
+    ))]);
+    let sink = std::rc::Rc::new(crate::store::RecordingInterruptSink::default());
+    app.store.set_interrupt_sink(sink.clone());
+    app.store.set_dispatch_clock_override(Some(9_900));
+    app.store.advance_clock(9_900);
+    app.press("escape");
+    app.store.set_dispatch_clock_override(Some(14_950));
+    app.store.advance_clock(14_950);
+    app.press("escape");
+    assert!(
+        sink.calls.borrow().is_empty(),
+        "the tick-sampled window (expires at 14_900) re-armed the 4950 ms pair instead of firing"
+    );
+    assert!(
+        app.store.interrupt_hint_armed("s1", 14_950) == Some(true),
+        "the pair re-armed (count 1)"
+    );
+}
+
+/// WP2 (c) GREEN — the close-hold arm anchors at the dispatch clock:
+/// with the pin at 10_000 and the store clock 100 ms behind (the
+/// tick lag), the hold expires at 10_000 + 5_000 — never at the
+/// store clock's 9_900 + 5_000 (the pre-fix arm read exactly that
+/// and shortened the required hold by up to one tick).
+#[test]
+fn close_hold_arm_anchors_the_dispatch_clock() {
+    let mut app = App::new((80, 24));
+    app.store.open_tab("s1", Some("A".to_owned()));
+    app.store.open_tab("s2", Some("B".to_owned()));
+    app.store.select_tab("s1");
+    app.store.set_dispatch_clock_override(Some(10_000));
+    app.store.advance_clock(9_900);
+    app.arm_strip_close_hold("s1", 30);
+    let hold = app.store.close_hold().expect("the hold armed");
+    assert_eq!(
+        hold.expires_ms,
+        10_000 + crate::store::MOUSE_CLOSE_HOLD_MS,
+        "the arm anchors at the dispatch clock, not the 100 ms-behind store clock"
+    );
+}
+
+/// WP2 (c) RED — the pre-fix behaviour, reproduced through the pin:
+/// the arm read the STORE clock's stale sample — wiring the pin to
+/// that sample (real time 10_000, the tick 9_900) anchors the hold
+/// 100 ms EARLY: the required hold is one tick SHORTER (the
+/// register's (3) impact).
+#[test]
+fn close_hold_store_clock_samples_shorten_the_hold() {
+    let mut app = App::new((80, 24));
+    app.store.open_tab("s1", Some("A".to_owned()));
+    app.store.open_tab("s2", Some("B".to_owned()));
+    app.store.select_tab("s1");
+    app.store.set_dispatch_clock_override(Some(9_900));
+    app.store.advance_clock(9_900);
+    app.arm_strip_close_hold("s1", 30);
+    let hold = app.store.close_hold().expect("the hold armed");
+    assert_eq!(
+        hold.expires_ms,
+        9_900 + crate::store::MOUSE_CLOSE_HOLD_MS,
+        "the store-clock anchor fires the hold one tick before the real 5 s"
+    );
+}
+
+/// WP2 (d) GREEN — the toast's pause/resume tracks the REAL elapsed
+/// time through the app's motion arm (the pin): a toast shown at
+/// dispatch 100_000 (1 s), paused at 100_500, resumed at 100_900 —
+/// the remaining is exactly the real elapsed's complement (500), so
+/// the deadline lands at 101_400 and the tick poll fires it there.
+#[test]
+fn toast_pause_resume_tracks_real_elapsed_on_the_dispatch_clock() {
+    let mut app = App::new((80, 24));
+    app.store.open_tab("s1", Some("T".to_owned()));
+    app.store.select_tab("s1");
+    app.store.set_dispatch_clock_override(Some(100_000));
+    app.store.toast_show(crate::components::toast::ToastOptions {
+        duration_ms: 1_000,
+        ..crate::components::toast::ToastOptions::info("m")
+    });
+    let (x, y, w, h) = app.toast_hit_rect().expect("the toast painted");
+    // Hover inside at dispatch 100_500: paused, remaining = 500 (the
+    // real elapsed 500).
+    app.store.set_dispatch_clock_override(Some(100_500));
+    app.mouse_event(&mouse(
+        crate::input_term::MouseEventKind::Moved,
+        u16::try_from(x + 2).unwrap_or(0),
+        u16::try_from(y + 1).unwrap_or(0),
+    ));
+    assert!(app.store.toasts().is_paused(), "hover paused the countdown");
+    // Leave at dispatch 100_900: resumed — deadline = 100_900 + 500.
+    app.store.set_dispatch_clock_override(Some(100_900));
+    app.mouse_event(&mouse(
+        crate::input_term::MouseEventKind::Moved,
+        u16::try_from(w + 10).unwrap_or(0),
+        u16::try_from(y + h).unwrap_or(0),
+    ));
+    assert!(!app.store.toasts().is_paused(), "leaving resumed the countdown");
+    app.store.toast_advance(101_399);
+    assert!(
+        app.store.toasts().current().is_some(),
+        "the resumed deadline is 101_400 (remaining = the real 500 ms): 101_399 is inside"
+    );
+    app.store.toast_advance(101_400);
+    assert!(
+        app.store.toasts().current().is_none(),
+        "the deadline fires exactly one tick after the real elapsed complement"
+    );
+}
+
+/// WP2 (d) RED — the pre-fix behaviour, reproduced through the pin:
+/// the pause sampled the STORE clock's stale tick (pin 100_400 while
+/// the real hover instant is 100_500) — `remaining` reads 600, 100 ms
+/// MORE than the real elapsed's complement, so the resumed toast
+/// lives one tick LONGER (the register's (4) impact).
+#[test]
+fn toast_pause_resume_store_clock_samples_extend_the_remaining() {
+    let mut app = App::new((80, 24));
+    app.store.open_tab("s1", Some("T".to_owned()));
+    app.store.select_tab("s1");
+    app.store.set_dispatch_clock_override(Some(100_000));
+    app.store.toast_show(crate::components::toast::ToastOptions {
+        duration_ms: 1_000,
+        ..crate::components::toast::ToastOptions::info("m")
+    });
+    let (x, y, w, h) = app.toast_hit_rect().expect("the toast painted");
+    // The stale tick sample: 100_400 while the real hover is 100_500.
+    app.store.set_dispatch_clock_override(Some(100_400));
+    app.mouse_event(&mouse(
+        crate::input_term::MouseEventKind::Moved,
+        u16::try_from(x + 2).unwrap_or(0),
+        u16::try_from(y + 1).unwrap_or(0),
+    ));
+    assert!(app.store.toasts().is_paused(), "hover paused the countdown");
+    // Resume at the fresh sample 100_900: deadline = 100_900 + 600.
+    app.store.set_dispatch_clock_override(Some(100_900));
+    app.mouse_event(&mouse(
+        crate::input_term::MouseEventKind::Moved,
+        u16::try_from(w + 10).unwrap_or(0),
+        u16::try_from(y + h).unwrap_or(0),
+    ));
+    app.store.toast_advance(101_400);
+    assert!(
+        app.store.toasts().current().is_some(),
+        "the stale pause sample kept 600 ms (not the real 500): the toast lives one tick longer"
+    );
+    app.store.toast_advance(101_500);
+    assert!(
+        app.store.toasts().current().is_none(),
+        "the extended deadline fires at 101_500"
+    );
+}
+
+/// WP2 (e) — the toast's TTL anchors at SHOW with the dispatch clock
+/// (the ref's `startedAt = Date.now(); setTimeout(dismiss,
+/// duration)`, ui/toast.tsx:138-142): the deadline is
+/// show + duration, and the FIRST TICK after show never re-arms it
+/// (the pre-fix port armed `deadline = first_tick + remaining`, so a
+/// toast lived up to one tick longer — a pre-fix tree fails the
+/// 101_000 boundary below, its deadline being 100_200 + 1_000).
+#[test]
+fn toast_deadline_anchors_at_show() {
+    let app = App::new((80, 24));
+    app.store.open_tab("s1", Some("T".to_owned()));
+    app.store.select_tab("s1");
+    app.store.set_dispatch_clock_override(Some(100_000));
+    app.store.toast_show(crate::components::toast::ToastOptions {
+        duration_ms: 1_000,
+        ..crate::components::toast::ToastOptions::info("m")
+    });
+    // The first tick poll (at 100_200) must NOT re-anchor the
+    // deadline (the pre-fix behaviour) — it stays 101_000.
+    app.store.toast_advance(100_200);
+    assert!(
+        app.store.toasts().current().is_some(),
+        "the first tick does not re-anchor the deadline"
+    );
+    app.store.toast_advance(100_999);
+    assert!(app.store.toasts().current().is_some(), "inside the anchored 1 s");
+    app.store.toast_advance(101_000);
+    assert!(
+        app.store.toasts().current().is_none(),
+        "dismiss after the duration (the show-anchored deadline, ± one tick of the poll)"
     );
 }
 

@@ -10,17 +10,24 @@ pub use oc_tui_core::keymap::{
     Outcome, OwnedCommandDef, SystemClock, LEADER_DEFAULT, LEADER_TIMEOUT_MS,
 };
 
-/// G-463 — the store-backed keymap clock. Chord/leader expiry must
-/// sample the STORE clock (the live time base the pump advances from
-/// the system tick); `App.clock` (`ManualClock`) never moves in
-/// production, so a pending chord's deadline could never pass and the
-/// sequence froze forever. Same class as the G-457 r2 selection and
-/// wheel reworks (read the store clock, not the frozen manual one).
-pub struct StoreClock<'a>(pub &'a crate::store::Store);
+/// G-463/G-603 — the keymap's dispatch-time clock. Chord/leader
+/// expiry must sample the DISPATCH clock (the one shared
+/// `dispatch_clock_override` pin on the store — the G-596 pattern);
+/// the ref arms a REAL `setTimeout(clearPendingSequence, timeout)`
+/// at the leader (keymap's addons/universal/timed-leader.ts:38-42),
+/// so the window is bounded by real time. The first port read
+/// `App.clock` (`ManualClock` — frozen at 0 in production, so a
+/// pending chord never expired); the G-463 rework moved to the STORE
+/// clock (the live time base the pump advances from the system
+/// tick) — but tick-sampled, so the effective window jitters by up
+/// to one tick (the G-603 class: a chord key 1 950 ms after the
+/// leader can be rejected where the ref accepts it). `ManualClock`
+/// stays for the keymap engine's own unit tests.
+pub struct DispatchClock<'a>(pub &'a crate::store::Store);
 
-impl Clock for StoreClock<'_> {
+impl Clock for DispatchClock<'_> {
     fn now_ms(&self) -> u64 {
-        self.0.clock()
+        self.0.dispatch_now_ms()
     }
 }
 
