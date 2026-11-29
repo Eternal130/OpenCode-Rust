@@ -259,6 +259,8 @@ fn w13_m3_corrupted_credential_row_scopes_the_failure() {
     // store is unaffected. The credential read's exact outcome rides
     // the survey export.
     assert_eq!(session_status, 200, "session list must survive a corrupt credential row");
+    // G-599 (iii) KEEP AS IS: an API survey — no screen exists on this
+    // face to settle, so no capture gate applies.
     export_survey(
         "w13-m3",
         "corrupt-row",
@@ -441,8 +443,13 @@ fn w13_perm_once_pair() {
     perm_boot(&mut rig);
     rig.write_both(b"hello\r");
     let (rust_ask, ref_ask) = wait_dialog(&rig, 40);
-    let dialog_ref = rig.normalize(&rig.ref_tui.screen_text());
-    let dialog_rust = rig.normalize(&rig.rust_tui.screen_text());
+    // G-599 (iii) — the permission dialog stays open for the whole
+    // tool run (the G-604 lesson: it is a STEADY state, never a
+    // capture transient): the pair-concurrent settled capture replaces
+    // the immediate post-needle screen read.
+    let (dialog_ref_raw, dialog_rust_raw) = capture_settled_pair(&rig.ref_tui, &rig.rust_tui);
+    let dialog_ref = rig.normalize(&dialog_ref_raw);
+    let dialog_rust = rig.normalize(&dialog_rust_raw);
     dump_grid("w13-po-dialog-ref", &dialog_ref);
     dump_grid("w13-po-dialog-rust", &dialog_rust);
     // G-598 H2 — the export lands BEFORE the assert (evidence first);
@@ -472,8 +479,12 @@ fn w13_perm_once_pair() {
     // G-598 H1 — the NEW ask2 state: the transcript behind the edit
     // ask (turn-0's output must be up on the rust end — the G-598
     // blanking was exactly its absence) plus the dialog itself.
-    let ask2_ref = rig.normalize(&rig.ref_tui.screen_text());
-    let ask2_rust = rig.normalize(&rig.rust_tui.screen_text());
+    // G-599 (iii) — the dialog is a STEADY state (the G-604 lesson):
+    // the pair-concurrent settled capture replaces the immediate
+    // post-needle screen read.
+    let (ask2_ref_raw, ask2_rust_raw) = capture_settled_pair(&rig.ref_tui, &rig.rust_tui);
+    let ask2_ref = rig.normalize(&ask2_ref_raw);
+    let ask2_rust = rig.normalize(&ask2_rust_raw);
     dump_grid("w13-po-ask2-ref", &ask2_ref);
     dump_grid("w13-po-ask2-rust", &ask2_rust);
     export_grid_diff("w13-perm-once", "ask2", &ask2_ref, &ask2_rust);
@@ -558,8 +569,12 @@ fn w13_perm_always_pair() {
     let (rust_ask2, ref_ask2) = wait_dialog(&rig, 40);
     // G-598 H1 — the ask2 state: the transcript behind the edit ask
     // (turn-0's output must be up on the rust end) plus the dialog.
-    let ask2_ref = rig.normalize(&rig.ref_tui.screen_text());
-    let ask2_rust = rig.normalize(&rig.rust_tui.screen_text());
+    // G-599 (iii) — the dialog is a STEADY state (the G-604 lesson):
+    // the pair-concurrent settled capture replaces the immediate
+    // post-needle screen read.
+    let (ask2_ref_raw, ask2_rust_raw) = capture_settled_pair(&rig.ref_tui, &rig.rust_tui);
+    let ask2_ref = rig.normalize(&ask2_ref_raw);
+    let ask2_rust = rig.normalize(&ask2_rust_raw);
     dump_grid("w13-pa-ask2-ref", &ask2_ref);
     dump_grid("w13-pa-ask2-rust", &ask2_rust);
     export_grid_diff("w13-perm-always", "ask2", &ask2_ref, &ask2_rust);
@@ -750,12 +765,16 @@ fn w13_omo_sections_at_trigger_width_pair() {
             std::thread::sleep(Duration::from_millis(150));
         }
     }
-    // slowF: a 2 s beat after the plugin face — the prompt below must
-    // clear the ref's first-submit boot-race window (the pair lane's
-    // forensics; wordmark+2+2 covers the pair lane's settle(3) form).
-    settle(2);
-    let home_ref = normalize(&ref_tui.screen_text());
-    let home_rust = normalize(&rust_tui.screen_text());
+    // G-471/G-599 (iii) — the settled home frames: the
+    // pair-concurrent settled capture replaces the blind settle(2)
+    // beat. The beat's OTHER duty — clearing the ref's first-submit
+    // boot-race window (G-549: the w13 boot-race guards are
+    // load-bearing) — is covered by the capture's own ≥2.5 s
+    // stability window, so the prompt below still types well past the
+    // race.
+    let (home_ref_raw, home_rust_raw) = capture_settled_pair(&ref_tui, &rust_tui);
+    let home_ref = normalize(&home_ref_raw);
+    let home_rust = normalize(&home_rust_raw);
     dump_grid("w13-omo-home-ref", &home_ref);
     dump_grid("w13-omo-home-rust", &home_rust);
     export_grid_diff("w13-omo", "home", &home_ref, &home_rust);
@@ -774,15 +793,14 @@ fn w13_omo_sections_at_trigger_width_pair() {
     // through the tui-bridge SDK port on the rust end) lands after
     // the plugin's 1 s render timer; a second dwell past the first
     // export captures the post-hydration sidebar rows.
-    // slowF: settle(8) -> settle(1) — the hydrated grids are
-    // BYTE-IDENTICAL to the home grids in the baseline (the
-    // hydration completes inside the plugin-load window above; the
-    // 8 s beat carried no live duty on this face — the lane's
-    // evidence table). 1 s keeps the two exports as distinct
-    // moments past the render timer.
-    settle(1);
-    let hydrated_ref = normalize(&ref_tui.screen_text());
-    let hydrated_rust = normalize(&rust_tui.screen_text());
+    // G-599 (iii) — the pair-concurrent settled capture replaces the
+    // blind settle(1): the capture's own ≥2.5 s window keeps the two
+    // exports distinct moments past the render timer (the hydration
+    // completes inside the first capture's window; the baseline grids
+    // were byte-identical between the two exports).
+    let (hydrated_ref_raw, hydrated_rust_raw) = capture_settled_pair(&ref_tui, &rust_tui);
+    let hydrated_ref = normalize(&hydrated_ref_raw);
+    let hydrated_rust = normalize(&hydrated_rust_raw);
     dump_grid("w13-omo-home-hydrated-ref", &hydrated_ref);
     dump_grid("w13-omo-home-hydrated-rust", &hydrated_rust);
     export_grid_diff("w13-omo", "home-hydrated", &hydrated_ref, &hydrated_rust);
