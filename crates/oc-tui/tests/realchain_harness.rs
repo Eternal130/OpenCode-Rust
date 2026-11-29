@@ -3373,8 +3373,7 @@ mod g599_hr599_unit_tests {
         // the root, so no re-expansion may fire.
         let tailless = normalize_grid("/tmp/opencode/t9w1-489858-v22ama…/project", &roots);
         assert_eq!(
-            tailless,
-            "/tmp/opencode/t9w1-489858-v22ama…/project\n",
+            tailless, "/tmp/opencode/t9w1-489858-v22ama…/project\n",
             "the tail-less mid-tag ellipsis is the product's own truncation — the harness must \
              not re-expand it"
         );
