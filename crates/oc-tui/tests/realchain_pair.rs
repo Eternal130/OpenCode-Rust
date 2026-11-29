@@ -57,9 +57,14 @@ use realchain_harness::{
 };
 use std::time::{Duration, Instant};
 
-/// The pair lane's CI semantics (W4 Important ②): the ref checkout and
-/// the pinned bun runtime are ENVIRONMENT dependencies this lane does
-/// not assume — absent means SKIP with the reason (never a red); on a
+/// The pair lane's CI semantics (W4 Important ②, updated by G-770/ci1):
+/// the ref checkout and the pinned bun runtime are ENVIRONMENT
+/// dependencies this lane does not assume — absent means SKIP here
+/// with the reason (never a red); on CI that applies to the BATTERY
+/// targets only (their coverage ruling is the local merge gate) — the
+/// fifteen paired anchor targets run provisioned in ci.yml's
+/// `anchors` job (T9_REF_ROOT/T9_BUN explicit; its pre-flight
+/// `test -f`s are exactly this macro's three skip conditions). On a
 /// lane-carrying machine the tests run directly.
 macro_rules! skip_without_ref_lane {
     () => {

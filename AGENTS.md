@@ -36,6 +36,7 @@ Wrap exactly one cargo command per invocation. Verification scripts (`tools/diff
 | Workspace gate | `tools/dev-gate.sh 'cargo nextest run --workspace --locked --no-fail-fast'` | required at closure |
 | PTY family | tools/dev-gate.sh 'cargo nextest run -p oc-tui -p oc-cli --locked --no-fail-fast --profile pty' | serialized test-threads=1, the fifteen anchors excluded (their own row below), the e1 canary stays, ~25min (measured 1494.4s) |
 | Historical anchors | T9_LANE_SHARDS=4 tools/dev-gate.sh 'cargo nextest run -p oc-tui --locked --test realchain_va17 --test realchain_va18 --test realchain_va19 --test realchain_va20 --test realchain_v21 --test realchain_v21b --test realchain_v21c --test realchain_v21d --test realchain_v21e --test realchain_v21f --test realchain_v21g --test realchain_v22a --test realchain_v21h --test realchain_stw11 --test realchain_stclk --profile anchors --no-fail-fast' | ~22min (measured 1324.6s) |
+| CI paired anchors | ci.yml `anchors` job (G-770): the same fifteen run per push on real runners — ref by commit-SHA tarball + bun 1.4.2 + the port bun from bunman's pin, `--profile anchors` off the nextest archive, the target set derived from the nextest profiles by `tools/diff/realchain/anchors_ci.py`, a JUnit gate against vacuous passes, adjudicate rc 2/3/no-reports = red; advisory until `vars.ANCHORS_BLOCKING=true` | per-run |
 
 Nextest rule (0.9.148): a profile's `default-filter` is intersected with every command-line filter (`-E`, `--test`, test names); `--ignore-default-filter` runs what a profile excludes.
 
@@ -50,7 +51,7 @@ T9_LANE_SHARDS=4 tools/dev-gate.sh 'cargo nextest run -p oc-tui --test realchain
 python3 tools/diff/realchain/adjudicate.py .test-logs/diff-reports
 ```
 
-The realchain family serializes on a **sharded cross-process flock**: `T9_LANE_SHARDS=<N>` (owner ruling 2026-11-23, default 4; pid-bucketed lock files, ~746s → ~420s for the battery). Unset or `1` = the historical single lock (byte-identical behavior; CI without the env self-serializes). `PTY_LANE_SHARDS` (pty family) stays default-off pending a soak.
+The realchain family serializes on a **sharded cross-process flock**: `T9_LANE_SHARDS=<N>` (owner ruling 2026-11-23, default 4; pid-bucketed lock files, ~746s → ~420s for the battery). Unset or `1` = the historical single lock (byte-identical behavior; CI without the env self-serializes — except the `anchors` job, which sets it from nproc, 1 or 2). `PTY_LANE_SHARDS` (pty family) stays default-off pending a soak.
 
 The tests only export differences to diff-reports/; judgment belongs to the controller's adjudication registry `tools/diff/realchain/adjudications.json` (exit 0 = all adjudicated / 2 = unadjudicated remains = merge red / 3 = infrastructure error). After changing product code, rebuild the binary first: `tools/dev-gate.sh 'cargo build -p oc-cli --bin opencode-rust'` — the freshness guard rejects stale binaries. When running omo scenarios from a worktree, the harness automatically falls back to the main checkout's plugin-payload.
 
