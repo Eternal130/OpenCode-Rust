@@ -1,0 +1,4 @@
+# store_arm_liveness allowlist — guardlib violation-id exceptions.
+# Normal state: EMPTY (a dead arm with no domain allowlist entry is red;
+# the domain classes live in store_arm_liveness.json).
+# Format: pattern | reason | ledger-id | owner | review-date
