@@ -2325,6 +2325,100 @@ pub fn capture_transient(tui: &TuiProcess) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// G-599 (iii)/WP6d — the wide-geom phase-B capture, extracted from
+// realchain_pair.rs's `capture_phase_b` closure so the wait/score
+// logic is a function of an injected screen reader, clock and sleeper
+// (unit-testable without a PTY).
+// ---------------------------------------------------------------------------
+
+/// The phase-B wait window (`realchain_pair.rs`'s original 10 s cap).
+pub const PHASE_B_WINDOW_MS: u64 = 10_000;
+
+/// The first-paint watch bound (the narrow legs' `capture_boot_face`
+/// bound — an end still blank this long after spawn is a CAPTURE
+/// FAILURE, not a face).
+pub const PHASE_B_FIRST_PAINT_CAP_MS: u64 = 30_000;
+
+/// The wide-geom phase-B capture's outcome.
+#[derive(Debug, Clone)]
+pub struct PhaseBCapture {
+    /// The captured grid — `None` when the end NEVER PAINTED (the
+    /// all-blank initial screen must never export as a state).
+    pub grid: Option<String>,
+    /// Milliseconds from capture start to the end's FIRST PAINT (the
+    /// first non-blank screen read); `None` when it never painted.
+    pub first_paint_ms: Option<u128>,
+    /// Total milliseconds the capture waited.
+    pub waited_ms: u128,
+    /// How the capture returned: `"phase-B"`, `"best"`, `"cap"`, or
+    /// `"never-painted"`.
+    pub returned_on: &'static str,
+}
+
+/// The wide-geom phase-B capture (G-599(ii)'s reworked wide-class
+/// gate), extracted as a pure function of an injected screen reader,
+/// clock and sleeper: poll `read`, return the grid the moment
+/// `is_phase_b` accepts it, otherwise keep the best-scoring grid and
+/// export it at the cap. The production closure passes
+/// `tui.screen_text` / `Instant::now` / `std::thread::sleep`; the unit
+/// tests pass synthetic readers (a clock that advances a fixed step
+/// per read, a no-op sleeper) so the window arithmetic is exercised
+/// without wall-clock waits.
+pub fn phase_b_capture_with(
+    mut read: impl FnMut() -> String,
+    clock: impl Fn() -> Instant,
+    mut sleep: impl FnMut(Duration),
+    is_phase_b: impl Fn(&str) -> bool,
+    score: impl Fn(&str) -> u32,
+) -> PhaseBCapture {
+    let start = clock();
+    let cap = Duration::from_millis(PHASE_B_WINDOW_MS);
+    // The original closure's shape: the pre-loop read seeds the best
+    // grid (the state at the deadline when nothing better lands).
+    let mut first_paint: Option<Instant> = None;
+    let mut best: (u32, String) = (0, read());
+    if !is_blank_grid(&best.1) {
+        first_paint = Some(clock());
+    }
+    loop {
+        let grid = read();
+        if first_paint.is_none() && !is_blank_grid(&grid) {
+            first_paint = Some(clock());
+        }
+        if is_phase_b(&grid) {
+            let waited = clock().duration_since(start).as_millis();
+            return PhaseBCapture {
+                first_paint_ms: first_paint.map(|at| at.duration_since(start).as_millis()),
+                waited_ms: waited,
+                grid: Some(grid),
+                returned_on: "phase-B",
+            };
+        }
+        let value = score(&grid);
+        if value > best.0 {
+            best = (value, grid);
+        }
+        if clock().duration_since(start) > cap {
+            let waited = clock().duration_since(start).as_millis();
+            return PhaseBCapture {
+                first_paint_ms: first_paint.map(|at| at.duration_since(start).as_millis()),
+                waited_ms: waited,
+                grid: Some(best.1),
+                returned_on: if best.0 > 0 { "best" } else { "cap" },
+            };
+        }
+        sleep(Duration::from_millis(100));
+    }
+}
+
+/// A grid is BLANK when every line is empty or whitespace-only (the
+/// pre-first-paint initial screen — e.g. the 40-byte all-blank ref
+/// frame the stclk closure chain exported for geom160-home0).
+fn is_blank_grid(grid: &str) -> bool {
+    grid.lines().all(|line| line.trim().is_empty())
+}
+
+// ---------------------------------------------------------------------------
 // slowE — the PAIR-CONCURRENT capture + the remark replay API.
 //
 // The families' serial shape is `capture_settled(&ref)` then
@@ -3033,4 +3127,183 @@ fn write_diff_report(
         let _ = std::fs::write(dir.join(format!("{base}.screen.txt")), screen);
     }
     let _ = std::fs::write(dir.join(format!("{base}.txt")), text);
+}
+
+// ---------------------------------------------------------------------------
+// G-599 (hr599) — the lane's unit tests. They live here (NOT in
+// realchain_harness_riders.rs — out of the lane's write scope) and are
+// PURE: no PTY, no fixed sleeps beyond the 3 ms log_file spacing, so
+// the riders file's duplication cost (16 targets × the riders' ~26.8 s
+// of fixed sleeps motivated the dedup) does not apply — each test is
+// sub-millisecond except tree_hash's two git spawns.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod g599_hr599_unit_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// WP4 — `log_file` stamps with unix SECONDS today: two gateways
+    /// of one family tag started in the same second share one file
+    /// (the stw13 discovery, register G-599 (iv)). The stamp must be
+    /// milliseconds plus the pid so same-second spawns never collide.
+    #[test]
+    fn g599_log_file_two_calls_same_second_differ() {
+        let first = log_file("gw");
+        std::thread::sleep(Duration::from_millis(3));
+        let second = log_file("gw");
+        assert_ne!(
+            first, second,
+            "two log_file calls in the same second must not share a path"
+        );
+        let name = second.file_name().unwrap().to_string_lossy().into_owned();
+        let pid = std::process::id();
+        assert!(
+            name.contains(&format!("-{pid}-")),
+            "the log stamp must embed the pid ({name})"
+        );
+    }
+
+    /// WP6a — the ref's native truncation can cut INSIDE the sandbox
+    /// root's LAST component and lose the tail entirely (the
+    /// v22a-marquee footer: `t9w1-489858-v22ama…/project` with the
+    /// root `t9w1-489858-v22amar`): the re-expansion must fire on the
+    /// head-only form too, so `sandbox-roots` can substitute the full
+    /// root on the ref side exactly as it does on the rust side.
+    #[test]
+    fn g599_ellipsis_tailless_midtag_reexpands() {
+        let marquee_root = "/tmp/opencode/t9w1-489858-v22amar";
+        let geom_root = "/tmp/opencode/t9w1-489858-geom160ref";
+        let roots = [marquee_root, geom_root];
+        // The tail-less form (WP6a's defect: no TAIL equals the root's
+        // suffix, so the stw13 re-expansion never fired on the ref
+        // side while the rust side normalized to `__ROOT__`).
+        let tailless = normalize_grid("/tmp/opencode/t9w1-489858-v22ama…/project", &roots);
+        assert_eq!(tailless, "__ROOT__/project\n");
+        // The existing mid-tag form keeps working (the stw13 fix).
+        let midtag = normalize_grid("/tmp/opencode/t9w1…-geom160ref/project", &roots);
+        assert_eq!(midtag, "__ROOT__/project\n");
+        // The double-ellipsis prefix form + a tail-less final ellipsis.
+        let nested = normalize_grid("/…/openco…/t9w1-…/project", &roots);
+        assert_eq!(nested, "__ROOT__/project\n");
+        // NEGATIVE: an ellipsis whose head is not a root prefix stays
+        // untouched (the composer's `Ask anything…`).
+        let bare = normalize_grid("Ask anything…", &roots);
+        assert_eq!(bare, "Ask anything…\n");
+    }
+
+    /// WP6b — `tree_hash()` runs `git rev-parse HEAD` in
+    /// `worktree_root()` (the MAIN checkout after the `.worktrees/<n>`
+    /// redirect), so a worktree lane's diff reports carry main's HEAD
+    /// instead of the tree that produced them (GAPS 2.2#5: a baseline
+    /// binds to its tree). The hash must come from the tree that
+    /// COMPILED this binary.
+    #[test]
+    fn g599_tree_hash_binds_to_the_compiling_tree() {
+        let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .to_path_buf();
+        let alive = manifest_root.join(".git").exists()
+            && manifest_root.join("crates/oc-tui/Cargo.toml").is_file();
+        if !alive {
+            eprintln!(
+                "G599 tree_hash: manifest root {} is not alive — binding unobservable",
+                manifest_root.display()
+            );
+            return;
+        }
+        let here = git_head_at(&manifest_root);
+        let fallback = git_head_at(&worktree_root());
+        if here == fallback {
+            eprintln!(
+                "G599 tree_hash: manifest HEAD == worktree_root() HEAD — binding unobservable \
+                 this run"
+            );
+            return;
+        }
+        assert_eq!(
+            tree_hash(),
+            here,
+            "tree_hash() must report the HEAD of the tree that compiled this binary ({}), not \
+             worktree_root()'s ({})",
+            manifest_root.display(),
+            worktree_root().display()
+        );
+    }
+
+    /// `git rev-parse HEAD` at an arbitrary root (the ground truth for
+    /// the tree_hash binding test).
+    fn git_head_at(root: &Path) -> String {
+        for program in ["git", "/usr/bin/git", "/usr/local/bin/git"] {
+            if let Ok(output) = std::process::Command::new(program)
+                .args(["rev-parse", "HEAD"])
+                .current_dir(root)
+                .output()
+            {
+                if output.status.success() {
+                    return String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                }
+            }
+        }
+        panic!("git rev-parse HEAD failed in {}", root.display());
+    }
+
+    /// WP6d — a synthetic reader that is BLANK for the first 12 s (a
+    /// cold ref under the first gate batch's load), then paints the
+    /// phase-B face. The capture must return the phase-B grid — the
+    /// unfixed window (10 s from SPAWN) returned the blank best grid
+    /// (the 40-byte geom160-home0 ref frame of the stclk closure).
+    #[test]
+    fn g599_phase_b_blank_then_paint_returns_phase_b_grid() {
+        const PHASE_B_GRID: &str = "█▀▀█ hero wordmark\nBuild · claude\nshift+tab hints row";
+        let reads = Cell::new(0usize);
+        let now = Cell::new(Instant::now());
+        let step = Duration::from_millis(100);
+        let read = || {
+            let n = reads.get();
+            reads.set(n + 1);
+            now.set(now.get() + step);
+            if n < 120 { " \n \n \n".to_owned() } else { PHASE_B_GRID.to_owned() }
+        };
+        let clock = || now.get();
+        let sleep = |_| {};
+        let is_phase_b = |grid: &str| grid.contains("shift+tab");
+        let score = |grid: &str| grid.lines().filter(|l| !l.trim().is_empty()).count() as u32;
+        let outcome = phase_b_capture_with(read, clock, sleep, is_phase_b, score);
+        let grid = outcome.grid.as_deref().unwrap_or("<never painted>");
+        assert!(
+            grid.contains("shift+tab"),
+            "the phase-B grid must be captured (got {grid:?}, returned_on={})",
+            outcome.returned_on
+        );
+    }
+
+    /// WP6d — a reader that NEVER paints: still blank 30 s after spawn
+    /// is a CAPTURE FAILURE, not a face — the capture must report
+    /// `never-painted` and return NO grid (a blank grid against a
+    /// painted one is not a comparison).
+    #[test]
+    fn g599_phase_b_never_paints_reports_never_painted() {
+        let now = Cell::new(Instant::now());
+        let step = Duration::from_millis(100);
+        let read = || {
+            now.set(now.get() + step);
+            " \n \n \n".to_owned()
+        };
+        let clock = || now.get();
+        let sleep = |_| {};
+        let is_phase_b = |grid: &str| grid.contains("shift+tab");
+        let score = |grid: &str| grid.lines().filter(|l| !l.trim().is_empty()).count() as u32;
+        let outcome = phase_b_capture_with(read, clock, sleep, is_phase_b, score);
+        assert!(
+            outcome.grid.is_none(),
+            "a never-painted end must return no grid (got {:?})",
+            outcome.grid
+        );
+        assert_eq!(
+            outcome.returned_on, "never-painted",
+            "a never-painted end is a capture failure, not a face"
+        );
+    }
 }

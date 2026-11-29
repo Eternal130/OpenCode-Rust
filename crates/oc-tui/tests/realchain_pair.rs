@@ -50,10 +50,10 @@ mod realchain_harness;
 
 use realchain_harness::{
     capture_settled_pair, corpus_dir, corpus_ref_dir, default_pace, dump_grid, export_grid_diff,
-    export_survey, http_get, http_post, lane_lock, normalize_grid, plugin_lane_skip_reason,
-    ref_lane_skip_reason, ref_root, ref_service_stop, ref_stage, ref_tui_spawn, sandbox,
-    service_start, service_stop, stage_plugins, worktree_dir, Gateway, LaneGuard, RefStage,
-    Sandbox, TuiProcess, WORDMARK,
+    export_survey, http_get, http_post, lane_lock, normalize_grid, phase_b_capture_with,
+    plugin_lane_skip_reason, ref_lane_skip_reason, ref_root, ref_service_stop, ref_stage,
+    ref_tui_spawn, sandbox, service_start, service_stop, stage_plugins, worktree_dir, Gateway,
+    LaneGuard, RefStage, Sandbox, TuiProcess, WORDMARK,
 };
 use std::time::{Duration, Instant};
 
@@ -1407,23 +1407,21 @@ fn geom_probe(tag: &str, scenario: &str, cols: u16, rows: u16) {
         let hints_clean = u32::from(hints.is_some_and(|line| !line.contains("...")));
         hero + statusline + hints_present + hints_clean
     };
+    // G-599(iii)/WP6d — the wait/score logic extracted into
+    // `phase_b_capture_with` (harness) so it is a function of an
+    // injected screen reader, clock and sleeper (unit-testable); the
+    // semantics are the closure's original ones at this stage.
     let capture_phase_b = |tui: Option<&TuiProcess>| -> String {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut best: (u32, String) = (0, tui.expect("tui").screen_text());
-        loop {
-            let grid = tui.expect("tui").screen_text();
-            if phase_b(&grid) {
-                return grid;
-            }
-            let score = phase_b_score(&grid);
-            if score > best.0 {
-                best = (score, grid);
-            }
-            if Instant::now() > deadline {
-                return best.1;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        let tui = tui.expect("tui");
+        phase_b_capture_with(
+            || tui.screen_text(),
+            Instant::now,
+            std::thread::sleep,
+            &phase_b,
+            &phase_b_score,
+        )
+        .grid
+        .expect("the unfixed phase-B capture always returns a grid")
     };
     // slowF: the <=16-col leg takes a 2 s beat AFTER the "Ask" face —
     // the composer's BOTTOM row (the truncated suggestion row under
