@@ -865,13 +865,10 @@
       "scenario_pattern": "w13-perm-always",
       "state_pattern": "*",
       "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:__MS__|__SECS__)"
-        ]
+        "timing_only": true
       },
       "classification": "framework-diff",
-      "justification": "ADJUDICATED (controller 2026-11-25): capture skew across the 1s duration-unit boundary — first export (post-va20 battery re-export) showed ref __MS__ vs rust __SECS__; targeted re-run of w13_perm_always_pair is EXACT at settle (13.6s PASS, tree d718f00a). Re-open as a real gap only if the shape reproduces at settled quiescence. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): CANNOT TELL — the divergent export was overwritten (only the newest export per state is kept) and no dump series shows the claimed 1 s duration-unit flip; the state is EXACT today. The shape is the over-broad timing family (any row carrying a timing token) — lane hr599 narrows it to a timing-only shape.",
+      "justification": "ADJUDICATED (controller 2026-11-25): capture skew across the 1s duration-unit boundary — first export (post-va20 battery re-export) showed ref __MS__ vs rust __SECS__; targeted re-run of w13_perm_always_pair is EXACT at settle (13.6s PASS, tree d718f00a). Re-open as a real gap only if the shape reproduces at settled quiescence. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): CANNOT TELL — the divergent export was overwritten (only the newest export per state is kept) and no dump series shows the claimed 1 s duration-unit flip; the state is EXACT today. The shape is the over-broad timing family (any row carrying a timing token) — lane hr599 narrows it to a timing-only shape. SHAPE 2026-11-29 (hr599 merge, G-599 (iv)a): the regex on the masked timing tokens is replaced by the positive `timing_only` clause — the row matches when the two ends differ in timing tokens only.",
       "g_ref": "timing capture (duration unit boundary)",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-25"
@@ -897,13 +894,10 @@
       "scenario_pattern": "w13-perm-once",
       "state_pattern": "*",
       "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:__MS__|__SECS__)"
-        ]
+        "timing_only": true
       },
       "classification": "framework-diff",
-      "justification": "ADJUDICATED (controller 2026-11-26): capture skew across the 1s duration-unit boundary — the post-va21 merge-gate export showed ref __MS__ vs rust __SECS__ on the settled footer; targeted re-run of w13_perm_once_pair at c9411950 is TRY2 PASS 13.663s (retry-passes, same signature as w13-perm-always-timing). Re-open as a real gap only if the shape reproduces at settled quiescence. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): CANNOT TELL — the divergent export was overwritten (only the newest export per state is kept) and no dump series shows the claimed 1 s duration-unit flip; the state is EXACT today. The shape is the over-broad timing family (any row carrying a timing token) — lane hr599 narrows it to a timing-only shape."
+      "justification": "ADJUDICATED (controller 2026-11-26): capture skew across the 1s duration-unit boundary — the post-va21 merge-gate export showed ref __MS__ vs rust __SECS__ on the settled footer; targeted re-run of w13_perm_once_pair at c9411950 is TRY2 PASS 13.663s (retry-passes, same signature as w13-perm-always-timing). Re-open as a real gap only if the shape reproduces at settled quiescence. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): CANNOT TELL — the divergent export was overwritten (only the newest export per state is kept) and no dump series shows the claimed 1 s duration-unit flip; the state is EXACT today. The shape is the over-broad timing family (any row carrying a timing token) — lane hr599 narrows it to a timing-only shape. SHAPE 2026-11-29 (hr599 merge, G-599 (iv)a): the regex on the masked timing tokens is replaced by the positive `timing_only` clause — the row matches when the two ends differ in timing tokens only."
     },
     {
       "id": "v21b-tabs-model-values-g515",
@@ -929,20 +923,17 @@
         ]
       },
       "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-26): the footer location label's elision face (ref tail-elides the root prefix, the port renders the raw cwd) — the G-496 footer-location-source family (wave va22b). Frame evidence: .test-logs/diff-reports/v21b-tabs-model-close-noactive.txt 2026-11-27: the close-noactive re-export's row ('__ROOT__r…/project shift+tab agents') widened the shape - the same footer-location elision face (the root prefix tail-elides on the ref)."
+      "justification": "ADJUDICATED (controller 2026-11-26): the footer location label's elision face (ref tail-elides the root prefix, the port renders the raw cwd) — the G-496 footer-location-source family (wave va22b). Frame evidence: .test-logs/diff-reports/v21b-tabs-model-close-noactive.txt 2026-11-27: the close-noactive re-export's row ('__ROOT__r…/project shift+tab agents') widened the shape - the same footer-location elision face (the root prefix tail-elides on the ref). 2026-11-29 (hr599 merge): not observed since WP6a re-expands the ref-side truncation (see v22a-marquee-footer-path-tailless-midtag-ellipsis); KEPT pending-fix — un-masking rides lane hr599b."
     },
     {
       "id": "w13-perm-reject-timing",
       "scenario_pattern": "w13-perm-reject",
       "state_pattern": "*",
       "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:__MS__|__TOKS__)"
-        ]
+        "timing_only": true
       },
       "classification": "framework-diff",
-      "justification": "ADJUDICATED (controller 2026-11-26): capture skew across the 1s duration-unit boundary on the rejected-settled footer (the merge-va21d gate export showed the ref __MS__/__TOKS__ mid-flight token vs the port's settled units) — the same 1s-boundary skew family as w13-perm-always-timing/w13-perm-once-timing; targeted re-run of w13_perm_reject_pair at 9f3c22bf is TRY1 PASS 18.889s (re-run exports EXACT). Re-open as a real gap only if the shape reproduces at settled quiescence. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): CANNOT TELL — the divergent export was overwritten (only the newest export per state is kept) and no dump series shows the claimed 1 s duration-unit flip; the state is EXACT today. The shape is the over-broad timing family (any row carrying a timing token) — lane hr599 narrows it to a timing-only shape."
+      "justification": "ADJUDICATED (controller 2026-11-26): capture skew across the 1s duration-unit boundary on the rejected-settled footer (the merge-va21d gate export showed the ref __MS__/__TOKS__ mid-flight token vs the port's settled units) — the same 1s-boundary skew family as w13-perm-always-timing/w13-perm-once-timing; targeted re-run of w13_perm_reject_pair at 9f3c22bf is TRY1 PASS 18.889s (re-run exports EXACT). Re-open as a real gap only if the shape reproduces at settled quiescence. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): CANNOT TELL — the divergent export was overwritten (only the newest export per state is kept) and no dump series shows the claimed 1 s duration-unit flip; the state is EXACT today. The shape is the over-broad timing family (any row carrying a timing token) — lane hr599 narrows it to a timing-only shape. SHAPE 2026-11-29 (hr599 merge, G-599 (iv)a): the regex on the masked timing tokens is replaced by the positive `timing_only` clause — the row matches when the two ends differ in timing tokens only."
     },
     {
       "id": "v21f-anchor-first-round",
@@ -1042,13 +1033,10 @@
       "scenario_pattern": "tl",
       "state_pattern": "toolloop",
       "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:__MS__|__SECS__)"
-        ]
+        "timing_only": true
       },
       "classification": "framework-diff",
-      "justification": "ADJUDICATED (controller 2026-11-28): capture skew across the 1s duration-unit boundary — the first va22a merge-gate export (13:44, under the 4-way gate load) showed ref __SECS__ vs rust __MS__ on the statusline (line 28), while the same product code exported EXACT at 13:23 (the lane's gate) and at 14:13:42 (the re-run gate, tree 19ba351e). Same signature as w13-perm-always-timing / w13-perm-once-timing. Re-open as a real gap only if the shape reproduces at settled quiescence. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): CANNOT TELL — the divergent export was overwritten (only the newest export per state is kept) and no dump series shows the claimed 1 s duration-unit flip; the state is EXACT today. The shape is the over-broad timing family (any row carrying a timing token) — lane hr599 narrows it to a timing-only shape."
+      "justification": "ADJUDICATED (controller 2026-11-28): capture skew across the 1s duration-unit boundary — the first va22a merge-gate export (13:44, under the 4-way gate load) showed ref __SECS__ vs rust __MS__ on the statusline (line 28), while the same product code exported EXACT at 13:23 (the lane's gate) and at 14:13:42 (the re-run gate, tree 19ba351e). Same signature as w13-perm-always-timing / w13-perm-once-timing. Re-open as a real gap only if the shape reproduces at settled quiescence. AUDIT 2026-11-29 (controller; the post-stw13 re-triage of every \"capture-phase\" adjudication — explorer findings spot-verified on disk): CANNOT TELL — the divergent export was overwritten (only the newest export per state is kept) and no dump series shows the claimed 1 s duration-unit flip; the state is EXACT today. The shape is the over-broad timing family (any row carrying a timing token) — lane hr599 narrows it to a timing-only shape. SHAPE 2026-11-29 (hr599 merge, G-599 (iv)a): the regex on the masked timing tokens is replaced by the positive `timing_only` clause — the row matches when the two ends differ in timing tokens only."
     },
     {
       "id": "v21h-rs-g489-g490-residuals",
@@ -1089,9 +1077,9 @@
           "t9w1-\\d+-v22ama[a-z]*…/project"
         ]
       },
-      "classification": "framework-diff",
-      "justification": "ADJUDICATED (controller 2026-11-29, stclk merge): normalization-coverage gap, not a render divergence — the ref-side footer path carries a TAIL-LESS mid-tag ellipsis (/tmp/opencode/t9w1-489858-v22ama…/project: the text before the ellipsis is the sandbox root's prefix and the root's tail is cut off), which the harness's reexpand_midtag_ellipsis cannot re-expand — it requires a non-empty tail equal to the root's suffix — so the sandbox-roots substitution never fires on the ref side while the rust side normalizes to __ROOT__ (its row carries the full root) and collapses the padding; the row differs by the path spelling only. Whether the ellipsis lands inside the root depends on the per-run sandbox stamp width, so the three v22a-marquee states read EXACT in the lane's baseline export and 1-row in its final one. Sibling of geom160-home0-path-ellipsis-unreexpanded. Fix owner: lane hr599 (tail-less mid-tag re-expansion in normalize_grid) — retire this entry at that merge; re-triage if the row persists afterwards.",
-      "g_ref": "G-599 harness normalizer coverage (fix owner: lane hr599)",
+      "classification": "pending-fix",
+      "justification": "RE-ADJUDICATED (controller 2026-11-29, hr599 merge): the 2026-11-29 stclk-merge adjudication of this row (\"normalization-coverage gap, not a render divergence\") was WRONG. Both ends truncate the location label with the same ported util (ref packages/tui/src/component/prompt/index.tsx:1621-1626 with packages/tui/src/ui/file-path.tsx:31; port crates/oc-tui/src/components/composer/render.rs:860-867) but with different width budgets: in the settled pre-hr599 exports the ref cut inside the root's last component (t9w1-489858-v22ama.../project) while the port showed the full root — a real, user-visible difference that only a long project path exposes (which is why the three states read EXACT with a short sandbox stamp and 1-row with a long one). The same face as v21b-tabs-model-location-elide. The row is INVISIBLE today: hr599 WP6a re-expands the tail-less mid-tag ellipsis, which is a product truncation and not a sandbox artifact — lane hr599b removes that re-expansion; until then this entry matches nothing.",
+      "g_ref": "G-496 footer-location family (wave va22b); masked since hr599 WP6a — un-masking rides lane hr599b",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-29",
       "last_observed": "2026-11-29"

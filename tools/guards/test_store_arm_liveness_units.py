@@ -118,10 +118,7 @@ SYNTHETIC_REGISTER = """# Known Divergences
 
 - **G-6 — some free-form header with no status word.** Body.
 
-<<<<<<< HEAD
-conflict content
-=======
-
+""" + "<<<<<<< HEAD\nconflict content\n=======\n" + """
 - **G-466 — narrowed; fixed parts (synthetic).** Body.
 - **G-313 — REVERSED and LANDED (synthetic).** Body.
 - **G-549 — REF-SIDE INHERENT BUG (synthetic).** Body.
