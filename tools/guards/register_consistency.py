@@ -71,6 +71,7 @@ REGISTER = guardlib.ROOT / "DIVERGENCES.md"
 STATUS_VOCABULARY = [
     "OPEN",
     "CLOSED",
+    "DEFERRED-BY-RULING",
     "PARTIALLY CLOSED",
     "narrowed",
     "REVERSED",

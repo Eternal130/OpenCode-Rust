@@ -1079,7 +1079,7 @@
       },
       "classification": "pending-fix",
       "justification": "RE-ADJUDICATED (controller 2026-11-29, hr599 merge): the 2026-11-29 stclk-merge adjudication of this row (\"normalization-coverage gap, not a render divergence\") was WRONG. Both ends truncate the location label with the same ported util (ref packages/tui/src/component/prompt/index.tsx:1621-1626 with packages/tui/src/ui/file-path.tsx:31; port crates/oc-tui/src/components/composer/render.rs:860-867) but with different width budgets: in the settled pre-hr599 exports the ref cut inside the root's last component (t9w1-489858-v22ama.../project) while the port showed the full root — a real, user-visible difference that only a long project path exposes (which is why the three states read EXACT with a short sandbox stamp and 1-row with a long one). The same face as v21b-tabs-model-location-elide. The row is INVISIBLE today: hr599 WP6a re-expands the tail-less mid-tag ellipsis, which is a product truncation and not a sandbox artifact — lane hr599b removes that re-expansion; until then this entry matches nothing.",
-      "g_ref": "G-496 footer-location family (wave va22b); masked since hr599 WP6a — un-masking rides lane hr599b",
+      "g_ref": "none yet — the location-label truncation budget, a face G-496 does NOT cover (G-496 is the value-source entry, server-side); registered with lane hr599b",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-29",
       "last_observed": "2026-11-29"
