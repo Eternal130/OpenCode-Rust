@@ -1078,6 +1078,23 @@
       "g_ref": "stw13 lane anchor export 2026-11-29 03:18:48 (tree 1ca1ee61 content)",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-29"
+    },
+    {
+      "id": "v22a-marquee-footer-path-tailless-midtag-ellipsis",
+      "scenario_pattern": "v22a-marquee",
+      "state_pattern": "*",
+      "shape": {
+        "kind": "regex",
+        "ref_contains": [
+          "t9w1-\\d+-v22ama[a-z]*…/project"
+        ]
+      },
+      "classification": "framework-diff",
+      "justification": "ADJUDICATED (controller 2026-11-29, stclk merge): normalization-coverage gap, not a render divergence — the ref-side footer path carries a TAIL-LESS mid-tag ellipsis (/tmp/opencode/t9w1-489858-v22ama…/project: the text before the ellipsis is the sandbox root's prefix and the root's tail is cut off), which the harness's reexpand_midtag_ellipsis cannot re-expand — it requires a non-empty tail equal to the root's suffix — so the sandbox-roots substitution never fires on the ref side while the rust side normalizes to __ROOT__ (its row carries the full root) and collapses the padding; the row differs by the path spelling only. Whether the ellipsis lands inside the root depends on the per-run sandbox stamp width, so the three v22a-marquee states read EXACT in the lane's baseline export and 1-row in its final one. Sibling of geom160-home0-path-ellipsis-unreexpanded. Fix owner: lane hr599 (tail-less mid-tag re-expansion in normalize_grid) — retire this entry at that merge; re-triage if the row persists afterwards.",
+      "g_ref": "G-599 harness normalizer coverage (fix owner: lane hr599)",
+      "adjudicated_by": "controller",
+      "adjudicated_at": "2026-11-29",
+      "last_observed": "2026-11-29"
     }
   ]
 }
