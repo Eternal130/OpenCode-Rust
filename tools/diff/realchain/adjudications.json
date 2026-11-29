@@ -924,7 +924,7 @@
       },
       "classification": "pending-fix",
       "justification": "ADJUDICATED (controller 2026-11-26): the footer location label's elision face (ref tail-elides the root prefix, the port renders the raw cwd) — the G-496 footer-location-source family (wave va22b). Frame evidence: .test-logs/diff-reports/v21b-tabs-model-close-noactive.txt 2026-11-27: the close-noactive re-export's row ('__ROOT__r…/project shift+tab agents') widened the shape - the same footer-location elision face (the root prefix tail-elides on the ref). 2026-11-29 (hr599 merge): not observed since WP6a re-expands the ref-side truncation (see v22a-marquee-footer-path-tailless-midtag-ellipsis); KEPT pending-fix — un-masking rides lane locl1 (G-743). 2026-11-29 (batch-2 registration): sibling of v22a-marquee-footer-path-tailless-midtag-ellipsis — the same location-label face; G-744 (the truncation budget) is the entry that covers it, G-496 remains the value-source family only. Lane locl1 re-exports realchain_v21b and reports whether the v21b-tabs-model-* states go EXACT; a remaining divergence is a new finding, not covered by this entry.",
-      "g_ref": "G-744 — the footer location label truncation budget (sibling of v22a-marquee-footer-path-tailless-midtag-ellipsis); un-masked by G-743 (lane locl1)"
+      "g_ref": "G-766 — the paired rig's sandbox-root asymmetry (the footer location label at the truncation util's fit boundary; the budgets are equal on both ends — G-744, closed as not a product gap); lane rig1 retires this entry"
     },
     {
       "id": "w13-perm-reject-timing",
@@ -1080,7 +1080,7 @@
       },
       "classification": "pending-fix",
       "justification": "RE-ADJUDICATED (controller 2026-11-29, hr599 merge): the 2026-11-29 stclk-merge adjudication of this row (\"normalization-coverage gap, not a render divergence\") was WRONG. Both ends truncate the location label with the same ported util (ref packages/tui/src/component/prompt/index.tsx:1621-1626 with packages/tui/src/ui/file-path.tsx:31; port crates/oc-tui/src/components/composer/render.rs:860-867) but with different width budgets: in the settled pre-hr599 exports the ref cut inside the root's last component (t9w1-489858-v22ama.../project) while the port showed the full root — a real, user-visible difference that only a long project path exposes (which is why the three states read EXACT with a short sandbox stamp and 1-row with a long one). The same face as v21b-tabs-model-location-elide. The row is INVISIBLE today: hr599 WP6a re-expands the tail-less mid-tag ellipsis, which is a product truncation and not a sandbox artifact — lane locl1 (G-743) removes that re-expansion; until then this entry matches nothing.",
-      "g_ref": "G-744 — the footer location label truncation budget; un-masked by G-743 (lane locl1): the row re-appears after the harness WP and goes EXACT after the product WP",
+      "g_ref": "G-766 — the paired rig's sandbox-root asymmetry (the footer location label at the truncation util's fit boundary; the budgets are equal on both ends — G-744, closed as not a product gap); lane rig1 retires this entry",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-29",
       "last_observed": "2026-11-29"
