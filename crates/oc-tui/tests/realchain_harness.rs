@@ -2601,17 +2601,21 @@ pub fn normalization_names() -> Vec<String> {
 /// (`t9w1…-geom160ref`, the geom160-home0-path-ellipsis-unreexpanded
 /// shape). The HEAD is the longest row-suffix before the ellipsis
 /// that equals the root's PREFIX; the TAIL is the longest row-prefix
-/// after it that equals the root's SUFFIX. G-599 (iii)/WP6a — the
-/// TAIL-LESS form (hr599): the ref's truncation can cut INSIDE the
-/// root's LAST component and lose the tail entirely
-/// (`t9w1-489858-v22ama…/project` with the root
-/// `t9w1-489858-v22amar` — the v22a-marquee footer), so a non-empty
-/// tail is NO LONGER required: a genuine truncation carries a
-/// meaningful head (≥4) and at least one hidden middle char
-/// (`head + tail < root.len()` — with an empty tail the whole root
-/// suffix is hidden) — the span is replaced with the full root (the
-/// `sandbox-roots` substitution then fires). `true` when any
-/// replacement landed.
+/// after it that equals the root's SUFFIX — a NON-EMPTY tail is
+/// REQUIRED: the recognized forms are the sandbox-stamp shapes whose
+/// tail still continues the root (the phase-A truncation). G-743
+/// (locl1) — the hr599 WP6a TAIL-LESS arm is REMOVED: a tail-less
+/// form (the cut inside the root's last component with everything
+/// past the ellipsis outside the root, `t9w1-489858-v22ama…/project`
+/// with the root `t9w1-489858-v22amar` — the v22a-marquee footer) is
+/// the PRODUCT's own location-label truncation (the G-744
+/// truncation-budget face), not a sandbox stamp — re-expanding it
+/// masked a real divergence in every paired export that runs this
+/// normalizer. A genuine sandbox stamp carries a meaningful head (≥4)
+/// AND a non-empty tail with at least one hidden middle char
+/// (`head + tail < root.len()`) — the span is replaced with the full
+/// root (the `sandbox-roots` substitution then fires). `true` when
+/// any replacement landed.
 fn reexpand_midtag_ellipsis(row: &mut String, roots: &[&str]) -> bool {
     let mut fired = false;
     for root in roots {
@@ -2640,10 +2644,13 @@ fn reexpand_midtag_ellipsis(row: &mut String, roots: &[&str]) -> bool {
             }
             // The tail: the largest t with row[at+3..at+3+t] ==
             // root[root.len()-t..] (a prefix of the row's
-            // post-ellipsis bytes that is a suffix of the root). May
-            // be ZERO — the tail-less form (WP6a): the truncation cut
-            // inside the root's last component and everything after
-            // the ellipsis lies OUTSIDE the root (`…/project`).
+            // post-ellipsis bytes that is a suffix of the root). G-743
+            // (locl1): a ZERO tail means the cut sits inside the
+            // root's last component with everything past the ellipsis
+            // OUTSIDE the root (`…/project`) — that is the product's
+            // own location-label truncation (the G-744 face), and it
+            // must NOT re-expand (the hr599 WP6a arm that accepted it
+            // is removed).
             let mut tail = 0usize;
             let rest = row_len.saturating_sub(at + WIDTH);
             for t in (1..=rest.min(root.len())).rev() {
@@ -2654,23 +2661,14 @@ fn reexpand_midtag_ellipsis(row: &mut String, roots: &[&str]) -> bool {
                     break;
                 }
             }
-            // WP6a — the TAIL-LESS form fires only when the
-            // post-ellipsis remainder does NOT continue the root: it
-            // must be empty or start with a character outside the
-            // root's component charset (`/…`, ` …`, `· …`). A
-            // remainder starting with `-`/alnum is a MID-COMPONENT
-            // cut whose right part still belongs to the root — that
-            // is the TAIL form's job (the correct root's own tail
-            // match) — and a head-only match against a SIBLING root
-            // sharing the pid prefix would mis-expand
-            // (`t9w1…-geom160ref` against the marquee root).
-            let remainder = &row[at + WIDTH..];
-            let continues_root = remainder
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-            let tailless_ok = tail == 0 && !continues_root;
-            if head >= 4 && head + tail < root.len() && (tail >= 1 || tailless_ok) {
+            // The sandbox-stamp form: a meaningful head AND a
+            // NON-EMPTY tail that still continues the root (the
+            // phase-A shapes), with at least one hidden middle char.
+            // The tail requirement also keeps a head-only match
+            // against a SIBLING root sharing the pid prefix from
+            // mis-expanding (`t9w1…-geom160ref` only fires against
+            // the geom root, whose own tail it carries).
+            if head >= 4 && tail >= 1 && head + tail < root.len() {
                 *row = format!("{}{}{}", &row[..at - head], root, &row[at + WIDTH + tail..]);
                 fired = true;
                 search_from = at - head + root.len();
@@ -3350,28 +3348,74 @@ mod g599_hr599_unit_tests {
         assert!(name.contains(&format!("-{pid}-")), "the log stamp must embed the pid ({name})");
     }
 
+    /// G-743 (locl1) — the TAIL-LESS mid-tag ellipsis is a PRODUCT
+    /// truncation, not a sandbox stamp: the ref's footer location
+    /// label truncates INSIDE the sandbox root's last component with
+    /// everything past the ellipsis OUTSIDE the root
+    /// (`t9w1-489858-v22ama…/project` with the root
+    /// `t9w1-489858-v22amar` — the v22a-marquee footer), so
+    /// re-expanding it to the full root replaces a real render face
+    /// (the G-744 location-label truncation budget) with a sandbox
+    /// artifact and masks the divergence in every paired export that
+    /// runs the normalizer. The normalizer must LEAVE it untouched;
+    /// only the sandbox-stamp forms — a mid-tag ellipsis whose TAIL
+    /// still continues the root (the phase-A shapes of G-599(ii)) —
+    /// re-expand.
+    #[test]
+    fn g743_tailless_midtag_ellipsis_stays_truncated() {
+        let marquee_root = "/tmp/opencode/t9w1-489858-v22amar";
+        let geom_root = "/tmp/opencode/t9w1-489858-geom160ref";
+        let roots = [marquee_root, geom_root];
+        // The tail-less form (the pre-locl1 harness re-expanded it —
+        // WP6a's defect, the very shape this test pins as RED on the
+        // unfixed tree): the cut sits inside the root's last
+        // component and the post-ellipsis remainder starts OUTSIDE
+        // the root, so no re-expansion may fire.
+        let tailless = normalize_grid("/tmp/opencode/t9w1-489858-v22ama…/project", &roots);
+        assert_eq!(
+            tailless,
+            "/tmp/opencode/t9w1-489858-v22ama…/project\n",
+            "the tail-less mid-tag ellipsis is the product's own truncation — the harness must \
+             not re-expand it"
+        );
+        // The sandbox-stamp forms KEEP re-expanding (G-599(ii): the
+        // phase-A truncation at the un-corrected full-width budget
+        // whose tail still continues the root).
+        let midtag = normalize_grid("/tmp/opencode/t9w1…-geom160ref/project", &roots);
+        assert_eq!(midtag, "__ROOT__/project\n");
+    }
+
     /// WP6a — the ref's native truncation can cut INSIDE the sandbox
     /// root's LAST component and lose the tail entirely (the
     /// v22a-marquee footer: `t9w1-489858-v22ama…/project` with the
     /// root `t9w1-489858-v22amar`): the re-expansion must fire on the
     /// head-only form too, so `sandbox-roots` can substitute the full
     /// root on the ref side exactly as it does on the rust side.
+    /// RE-PINNED by G-743 (locl1): the tail-less form is the
+    /// product's own truncation (the G-744 face), NOT a sandbox
+    /// stamp — the head-only re-expansion was the mask and is
+    /// REMOVED; this test now pins the stayed-truncated shape and
+    /// keeps the sandbox-stamp (tailed) forms as the positive arms.
     #[test]
     fn g599_ellipsis_tailless_midtag_reexpands() {
         let marquee_root = "/tmp/opencode/t9w1-489858-v22amar";
         let geom_root = "/tmp/opencode/t9w1-489858-geom160ref";
         let roots = [marquee_root, geom_root];
-        // The tail-less form (WP6a's defect: no TAIL equals the root's
-        // suffix, so the stw13 re-expansion never fired on the ref
-        // side while the rust side normalized to `__ROOT__`).
+        // The tail-less form (G-743): stays exactly as the product
+        // truncated it — no re-expansion, no root substitution (the
+        // truncated path no longer contains the full root).
         let tailless = normalize_grid("/tmp/opencode/t9w1-489858-v22ama…/project", &roots);
-        assert_eq!(tailless, "__ROOT__/project\n");
-        // The existing mid-tag form keeps working (the stw13 fix).
+        assert_eq!(tailless, "/tmp/opencode/t9w1-489858-v22ama…/project\n");
+        // The existing mid-tag form keeps working (the stw13 fix — a
+        // TAIL that continues the root is the sandbox stamp shape).
         let midtag = normalize_grid("/tmp/opencode/t9w1…-geom160ref/project", &roots);
         assert_eq!(midtag, "__ROOT__/project\n");
-        // The double-ellipsis prefix form + a tail-less final ellipsis.
+        // The double-ellipsis prefix form + a tail-less final
+        // ellipsis: the `/…`→`/tmp/opencode` prefix re-expansion
+        // (a symmetric, both-ends normalization) still fires, but the
+        // final tail-less ellipsis stays truncated.
         let nested = normalize_grid("/…/openco…/t9w1-…/project", &roots);
-        assert_eq!(nested, "__ROOT__/project\n");
+        assert_eq!(nested, "/tmp/opencode/t9w1-…/project\n");
         // NEGATIVE: an ellipsis whose head is not a root prefix stays
         // untouched (the composer's `Ask anything…`).
         let bare = normalize_grid("Ask anything…", &roots);
