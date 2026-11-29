@@ -70,9 +70,10 @@
 mod realchain_harness;
 
 use realchain_harness::{
-    capture_settled, default_pace, dump_grid, export_grid_diff, lane_lock, normalize_grid,
-    ref_lane_skip_reason, ref_mini_spawn, ref_service_stop, ref_stage, ref_tui_spawn, sandbox,
-    service_start, service_stop, Gateway, LaneGuard, RefStage, Sandbox, TuiProcess, WORDMARK,
+    capture_settled, capture_settled_pair, default_pace, dump_grid, export_grid_diff, lane_lock,
+    normalize_grid, ref_lane_skip_reason, ref_mini_spawn, ref_service_stop, ref_stage,
+    ref_tui_spawn, sandbox, service_start, service_stop, Gateway, LaneGuard, RefStage, Sandbox,
+    TuiProcess, WORDMARK,
 };
 use std::time::Duration;
 
@@ -485,38 +486,39 @@ fn v22a_reconnecting_centering_pair() {
     // The loss: stop both servers (the TUIs stay alive on their PTYs).
     ref_service_stop(&rig.refbox, &rig.stage);
     service_stop(&rig.rust);
-    // Poll each end for its overlay face; capture the grid THE MOMENT
-    // it shows (the ref's managed respawn clears it seconds later).
+    // G-599 (iii) — the overlay is STEADY while disconnected: both
+    // ends' reconnect loops wait a fixed ≥1 s between attempts (ref
+    // client/solid/connection.ts:33 `reconnectDelay = 1_000`; the
+    // port's fixed 1 s backoff, crates/oc-tui/src/data.rs:315 — the
+    // G-458 ruling), so nothing repaints the face inside the settled
+    // capture's 2.5 s certification window. The OLD form captured each
+    // end's grid 400 ms after its FIRST matching frame — a mid-arrival
+    // read; the conversion waits for BOTH ends' overlay needles, then
+    // captures with the pair-concurrent settled capture (the ref's
+    // managed respawn clears the overlay only when the service
+    // actually returns — the rigs keep it down).
     let overlay_text =
         |screen: &str| screen.contains("Connection lost") || screen.contains("Restarting service");
-    let mut rust_grid: Option<String> = None;
-    let mut ref_grid: Option<String> = None;
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while std::time::Instant::now() < deadline {
-        if rust_grid.is_none() && overlay_text(&rig.rust_tui.screen_text()) {
-            std::thread::sleep(Duration::from_millis(400));
-            rust_grid = Some(rig.rust_tui.screen_text());
-        }
-        if ref_grid.is_none() && overlay_text(&rig.ref_tui.screen_text()) {
-            std::thread::sleep(Duration::from_millis(400));
-            ref_grid = Some(rig.ref_tui.screen_text());
-        }
-        if rust_grid.is_some() && ref_grid.is_some() {
+    let (mut rust_seen, mut ref_seen) = (false, false);
+    while !(rust_seen && ref_seen) {
+        rust_seen = rust_seen || overlay_text(&rig.rust_tui.screen_text());
+        ref_seen = ref_seen || overlay_text(&rig.ref_tui.screen_text());
+        if rust_seen && ref_seen {
             break;
         }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    let (rust_seen, ref_seen) = (rust_grid.is_some(), ref_grid.is_some());
-    let (Some(ref_grid), Some(rust_grid)) = (ref_grid, rust_grid) else {
-        panic!(
-            "V22A reconnecting RED: the loss overlays never settled (rust={rust_seen}, \
+        assert!(
+            std::time::Instant::now() <= deadline,
+            "V22A reconnecting RED: the loss overlays never landed (rust={rust_seen}, \
              ref={ref_seen}); rust screen:\n{}\nref screen:\n{}",
             rig.rust_tui.screen_text(),
             rig.ref_tui.screen_text()
         );
-    };
-    let ref_grid = rig.normalize(&ref_grid);
-    let rust_grid = rig.normalize(&rust_grid);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let (ref_raw, rust_raw) = capture_settled_pair(&rig.ref_tui, &rig.rust_tui);
+    let ref_grid = rig.normalize(&ref_raw);
+    let rust_grid = rig.normalize(&rust_raw);
     dump_grid("v22a-reconnecting-loss-settled-ref", &ref_grid);
     dump_grid("v22a-reconnecting-loss-settled-rust", &rust_grid);
     drop(rig);

@@ -104,7 +104,11 @@ impl Drop for Rig {
 fn t9_1_boot_connects_and_settles() {
     let rig = rig("t9-1", false);
     let settled = rig.tui.wait_for(WORDMARK, 0, Duration::from_secs(30));
-    let screen = rig.tui.screen_text();
+    // G-599 (iii) — settle the end before the survey read: the
+    // wordmark needle landing does not mean the boot face finished
+    // painting (capture_settled: a 60 ms poll, a 2.5 s grid-stability
+    // window, a 10 s cap — realchain_harness.rs).
+    let screen = realchain_harness::capture_settled(&rig.tui);
     drop(rig);
     assert!(settled, "T9-1 RED: the TUI never settled on the wordmark\n{screen}");
     // W12/2.2#12: the reconnect/error-indicator scan is rust-side
@@ -252,7 +256,11 @@ fn t9_5_sidebar_assembles_ref_content() {
     let from = rig.tui.raw_len();
     rig.tui.write(b"hello\r");
     let replied = rig.tui.wait_for(b"REALCHAIN-REPLAY-OK", from, Duration::from_secs(30));
-    let screen = rig.tui.screen_text();
+    // G-599 (iii) — settle the end before the survey read: the reply
+    // needle landing does not mean the tab/meta/sidebar rows finished
+    // painting (capture_settled: a 60 ms poll, a 2.5 s grid-stability
+    // window, a 10 s cap — realchain_harness.rs).
+    let screen = realchain_harness::capture_settled(&rig.tui);
     dump_grid("t9-5-rust-160", &screen);
     drop(rig);
     assert!(replied, "T9-5 RED: reply never rendered; screen:\n{screen}");
@@ -343,6 +351,10 @@ fn t9_8_slow_boot_window_stays_clean_of_connection_lost() {
     // "Connection lost" flashes) is EXPORTED as a survey (registry
     // expectation: 0) and adjudicated controller-side, not asserted
     // in-test.
+    // G-599 (iii) KEEP AS IS: a raw-window scan BY DESIGN — the face
+    // under test is a TRANSIENT that a settled capture would wait out
+    // (the whole point is counting one-frame flashes inside the
+    // window).
     let boot_start = std::time::Instant::now();
     let mut flash_count: u64 = 0;
     let mut flash_screen: Option<String> = None;

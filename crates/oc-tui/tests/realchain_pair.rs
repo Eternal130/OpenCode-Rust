@@ -50,10 +50,10 @@ mod realchain_harness;
 
 use realchain_harness::{
     capture_settled_pair, corpus_dir, corpus_ref_dir, default_pace, dump_grid, export_grid_diff,
-    export_survey, http_get, http_post, lane_lock, normalize_grid, plugin_lane_skip_reason,
-    ref_lane_skip_reason, ref_root, ref_service_stop, ref_stage, ref_tui_spawn, sandbox,
-    service_start, service_stop, stage_plugins, worktree_dir, Gateway, LaneGuard, RefStage,
-    Sandbox, TuiProcess, WORDMARK,
+    export_survey, http_get, http_post, lane_lock, normalize_grid, phase_b_capture_with,
+    plugin_lane_skip_reason, ref_lane_skip_reason, ref_root, ref_service_stop, ref_stage,
+    ref_tui_spawn, sandbox, service_start, service_stop, settle_bounded, stage_plugins,
+    worktree_dir, Gateway, LaneGuard, RefStage, Sandbox, TuiProcess, TOAST_SETTLE_CAP_MS, WORDMARK,
 };
 use std::time::{Duration, Instant};
 
@@ -805,6 +805,10 @@ fn p1_slow_ttft_state_pair() {
     // is this report's own.
     let busy_ref = rig.normalize(&ref_busy);
     let busy_rust = rig.normalize(&rust_busy);
+    // G-599 (iii) KEEP AS IS: transient BY DESIGN — a streaming frame
+    // inside the paced 4 s TTFT window (the w12-midstream-*
+    // adjudications rest on this state); a settled capture would wait
+    // the face out.
     export_grid_diff("p1", "busy", &busy_ref, &busy_rust);
     // slowF: the two serial `wait_for_screen` legs run CONCURRENTLY now
     // (the 30 s rust window used to gate the ref leg's start).
@@ -846,6 +850,10 @@ fn p2_slow_tps_stream_pair() {
     // is this report's own.
     let mid_ref = rig.normalize(&ref_mid);
     let mid_rust = rig.normalize(&rust_mid);
+    // G-599 (iii) KEEP AS IS: transient BY DESIGN — a streaming frame
+    // inside the paced 5 tps window (the w12-midstream-*
+    // adjudications rest on this state); a settled capture would wait
+    // the face out.
     export_grid_diff("p2", "mid", &mid_ref, &mid_rust);
     // slowF: the two serial `wait_for_screen` legs run CONCURRENTLY now
     // (the paced stream completes on both ends around the same
@@ -1214,6 +1222,10 @@ const GEOM_LONG_TITLE: &str = "Long Session Title That Must Truncate In The Tab 
 struct GeomRig {
     _lane: LaneGuard,
     _gateway: Gateway,
+    /// G-599 WP6d — the gateway log path (kept for the phase-B
+    /// capture diagnostics: a never-painted end's diagnostic names the
+    /// log its wire traffic would live in).
+    gateway_log: std::path::PathBuf,
     rust: Sandbox,
     refbox: Sandbox,
     stage: RefStage,
@@ -1287,6 +1299,7 @@ impl Drop for GeomRig {
 fn geom_rig(tag: &str, cols: u16, rows: u16) -> GeomRig {
     let lane = lane_lock();
     let gateway = Gateway::spawn_paced(tag, None, &default_pace());
+    let gateway_log = gateway.log_path().to_path_buf();
     let rust = sandbox(tag, gateway.port);
     let refbox = sandbox(&format!("{tag}ref"), gateway.port);
     rust.write_config(&[], "replay/claude-opus-4-7");
@@ -1298,6 +1311,7 @@ fn geom_rig(tag: &str, cols: u16, rows: u16) -> GeomRig {
     GeomRig {
         _lane: lane,
         _gateway: gateway,
+        gateway_log,
         rust,
         refbox,
         stage,
@@ -1407,22 +1421,44 @@ fn geom_probe(tag: &str, scenario: &str, cols: u16, rows: u16) {
         let hints_clean = u32::from(hints.is_some_and(|line| !line.contains("...")));
         hero + statusline + hints_present + hints_clean
     };
-    let capture_phase_b = |tui: Option<&TuiProcess>| -> String {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut best: (u32, String) = (0, tui.expect("tui").screen_text());
-        loop {
-            let grid = tui.expect("tui").screen_text();
-            if phase_b(&grid) {
-                return grid;
-            }
-            let score = phase_b_score(&grid);
-            if score > best.0 {
-                best = (score, grid);
-            }
-            if Instant::now() > deadline {
-                return best.1;
-            }
-            std::thread::sleep(Duration::from_millis(100));
+    // G-599(iii)/WP6d — the wait/score logic extracted into
+    // `phase_b_capture_with` (harness) so it is a function of an
+    // injected screen reader, clock and sleeper (unit-testable). The
+    // phase-B window starts at the end's FIRST PAINT, not at spawn
+    // (the stclk closure chain's first realchain batch spawned three
+    // refs right after the test build and the ref's 40-byte all-blank
+    // frame exported as geom160-home0); an end still blank 30 s after
+    // spawn is a CAPTURE FAILURE, not a face: ONE labeled diagnostic
+    // line (which end, waited ms, the gateway log path) + ONE labeled
+    // survey row for that state, and NO grid diff for it (a blank grid
+    // against a painted one is not a comparison). The per-wait line
+    // prints for EVERY wide capture (first-paint offset / waited /
+    // returned-on) — the lane report's per-wait table. The test stays
+    // EXPORT-ONLY: no new load-sensitive red (2.2#11).
+    let gw_log = rig.gateway_log.clone();
+    let capture_phase_b = |state: &str, end: &str, tui: Option<&TuiProcess>| -> Option<String> {
+        let tui = tui.expect("tui");
+        let capture = phase_b_capture_with(
+            || tui.screen_text(),
+            Instant::now,
+            std::thread::sleep,
+            |grid: &str| phase_b(grid),
+            |grid: &str| phase_b_score(grid),
+        );
+        eprintln!(
+            "GEOM phase-B capture: scenario={scenario} state={state} end={end} \
+             first_paint={} waited={}ms returned_on={} gateway_log={}",
+            capture.first_paint_ms.map_or_else(|| "never".to_owned(), |ms| format!("{ms}ms")),
+            capture.waited_ms,
+            capture.returned_on,
+            gw_log.display()
+        );
+        if let Some(grid) = capture.grid {
+            Some(grid)
+        } else {
+            let label = format!("{end} first paint within 30 s of spawn");
+            export_survey(scenario, state, &[(label.as_str(), 1, 0)], None);
+            None
         }
     };
     // slowF: the <=16-col leg takes a 2 s beat AFTER the "Ask" face —
@@ -1457,45 +1493,51 @@ fn geom_probe(tag: &str, scenario: &str, cols: u16, rows: u16) {
         }
     };
     let h0_ref_raw = if wide {
-        capture_phase_b(rig.ref_tui.as_ref())
+        capture_phase_b("home0", "ref", rig.ref_tui.as_ref())
     } else {
-        capture_boot_face(rig.ref_tui.as_ref())
+        Some(capture_boot_face(rig.ref_tui.as_ref()))
     };
     let h0_rust_raw = if wide {
-        capture_phase_b(rig.rust_tui.as_ref())
+        capture_phase_b("home0", "rust", rig.rust_tui.as_ref())
     } else {
-        capture_boot_face(rig.rust_tui.as_ref())
+        Some(capture_boot_face(rig.rust_tui.as_ref()))
     };
-    let h0_ref = rig.normalize(&h0_ref_raw);
-    let h0_rust = rig.normalize(&h0_rust_raw);
-    dump_grid(&format!("{scenario}-home0-ref"), &h0_ref);
-    dump_grid(&format!("{scenario}-home0-rust"), &h0_rust);
-    export_grid_diff(scenario, "home0", &h0_ref, &h0_rust);
-    if wide {
-        // G-599(ii) — keep the statusline-order face observable via
-        // the survey (the capture retry gates on the row's arrival, so
-        // a missing or reordered row is a scalar divergence row, not
-        // only a grid diff).
-        let statusline_rows = |grid: &str| -> u64 {
-            grid.matches("Build · claude-opus-4-7 Replay Anthropic").count() as u64
-        };
-        export_survey(
-            scenario,
-            "home0-statusline-order",
-            &[
-                (
-                    "ref statusline row (agent · model · Replay Anthropic order)",
-                    1,
-                    statusline_rows(&h0_ref),
-                ),
-                (
-                    "rust statusline row (agent · model · Replay Anthropic order)",
-                    1,
-                    statusline_rows(&h0_rust),
-                ),
-            ],
-            None,
-        );
+    // WP6d — a never-painted end has no grid to compare: its state
+    // report is the first-paint survey row the capture already
+    // exported; the grid diff and the statusline-order survey (which
+    // would count rows on a grid that does not exist) are skipped.
+    if let (Some(h0_ref_raw), Some(h0_rust_raw)) = (h0_ref_raw, h0_rust_raw) {
+        let h0_ref = rig.normalize(&h0_ref_raw);
+        let h0_rust = rig.normalize(&h0_rust_raw);
+        dump_grid(&format!("{scenario}-home0-ref"), &h0_ref);
+        dump_grid(&format!("{scenario}-home0-rust"), &h0_rust);
+        export_grid_diff(scenario, "home0", &h0_ref, &h0_rust);
+        if wide {
+            // G-599(ii) — keep the statusline-order face observable via
+            // the survey (the capture retry gates on the row's arrival, so
+            // a missing or reordered row is a scalar divergence row, not
+            // only a grid diff).
+            let statusline_rows = |grid: &str| -> u64 {
+                grid.matches("Build · claude-opus-4-7 Replay Anthropic").count() as u64
+            };
+            export_survey(
+                scenario,
+                "home0-statusline-order",
+                &[
+                    (
+                        "ref statusline row (agent · model · Replay Anthropic order)",
+                        1,
+                        statusline_rows(&h0_ref),
+                    ),
+                    (
+                        "rust statusline row (agent · model · Replay Anthropic order)",
+                        1,
+                        statusline_rows(&h0_rust),
+                    ),
+                ],
+                None,
+            );
+        }
     }
     assert!(
         geom_wait_api(&rig.rust_url, rig.rust_password.as_deref()),
@@ -1540,47 +1582,51 @@ fn geom_probe(tag: &str, scenario: &str, cols: u16, rows: u16) {
     let ref_a = face(rig.ref_tui.as_ref());
     assert!(rig.alive(), "GEOM rig RED: a TUI died before state A");
     // G-599(ii) — the wide class captures the settled phase-B face per
-    // end (the same retry/score/cap form as home0; the narrow legs
-    // keep the capture-the-instant discipline — the phase-B rows do
-    // not fit there). No settle slack between wait and capture.
+    // end (the same first-paint-gated retry/score/cap form as home0;
+    // the narrow legs keep the capture-the-instant discipline — the
+    // phase-B rows do not fit there). No settle slack between wait and
+    // capture.
     let a_ref_raw = if wide {
-        capture_phase_b(rig.ref_tui.as_ref())
+        capture_phase_b("home", "ref", rig.ref_tui.as_ref())
     } else {
-        rig.ref_tui.as_ref().expect("ref tui").screen_text()
+        Some(rig.ref_tui.as_ref().expect("ref tui").screen_text())
     };
     let a_rust_raw = if wide {
-        capture_phase_b(rig.rust_tui.as_ref())
+        capture_phase_b("home", "rust", rig.rust_tui.as_ref())
     } else {
-        rig.rust_tui.as_ref().expect("rust tui").screen_text()
+        Some(rig.rust_tui.as_ref().expect("rust tui").screen_text())
     };
-    let a_ref = rig.normalize(&a_ref_raw);
-    let a_rust = rig.normalize(&a_rust_raw);
-    dump_grid(&format!("{scenario}-home-ref"), &a_ref);
-    dump_grid(&format!("{scenario}-home-rust"), &a_rust);
-    export_grid_diff(scenario, "home", &a_ref, &a_rust);
-    if wide {
-        // G-599(ii) — the statusline-order face stays survey-observable
-        // for the home state too.
-        let statusline_rows = |grid: &str| -> u64 {
-            grid.matches("Build · claude-opus-4-7 Replay Anthropic").count() as u64
-        };
-        export_survey(
-            scenario,
-            "home-statusline-order",
-            &[
-                (
-                    "ref statusline row (agent · model · Replay Anthropic order)",
-                    1,
-                    statusline_rows(&a_ref),
-                ),
-                (
-                    "rust statusline row (agent · model · Replay Anthropic order)",
-                    1,
-                    statusline_rows(&a_rust),
-                ),
-            ],
-            None,
-        );
+    // WP6d — the never-painted handling mirrors home0.
+    if let (Some(a_ref_raw), Some(a_rust_raw)) = (a_ref_raw, a_rust_raw) {
+        let a_ref = rig.normalize(&a_ref_raw);
+        let a_rust = rig.normalize(&a_rust_raw);
+        dump_grid(&format!("{scenario}-home-ref"), &a_ref);
+        dump_grid(&format!("{scenario}-home-rust"), &a_rust);
+        export_grid_diff(scenario, "home", &a_ref, &a_rust);
+        if wide {
+            // G-599(ii) — the statusline-order face stays survey-observable
+            // for the home state too.
+            let statusline_rows = |grid: &str| -> u64 {
+                grid.matches("Build · claude-opus-4-7 Replay Anthropic").count() as u64
+            };
+            export_survey(
+                scenario,
+                "home-statusline-order",
+                &[
+                    (
+                        "ref statusline row (agent · model · Replay Anthropic order)",
+                        1,
+                        statusline_rows(&a_ref),
+                    ),
+                    (
+                        "rust statusline row (agent · model · Replay Anthropic order)",
+                        1,
+                        statusline_rows(&a_rust),
+                    ),
+                ],
+                None,
+            );
+        }
     }
     // State B — `<leader>l` opens the Sessions dialog. Rig health: the
     // REF dialog must show its session rows (a ref that never opened it
@@ -1769,14 +1815,21 @@ fn p5_selection_copy_toast_pair() {
     };
     let rust_toast =
         rust_anchor.is_some_and(|(x, y)| select_until_toast(&mut rig.rust_tui, x + 2, y));
-    std::thread::sleep(Duration::from_millis(300));
-    let rust_grid = rig.normalize(&rig.rust_tui.screen_text());
+    // G-599 (iii) TOAST gate — the toast needle has landed on this end
+    // (`select_until_toast`'s wait); the blind 300 ms beat becomes a
+    // bounded paint-settle capped at a third of the toast TTL (5 s on
+    // both ends: the ref's `duration={5000}` default,
+    // packages/ui/src/feedback/toast/toast.tsx:61; the port's
+    // TOAST_DEFAULT_DURATION_MS, crates/oc-tui/src/components/toast.rs:76)
+    // — capture_settled's 2.5 s window could outlive the face.
+    let rust_grid_raw = settle_bounded(&rig.rust_tui, Duration::from_millis(TOAST_SETTLE_CAP_MS));
+    let rust_grid = rig.normalize(&rust_grid_raw);
     // REF-side scenario-content sanity ONLY (W12: the ref toast is the
     // rig's proof the stroke selected + released over selectable text).
     let ref_toasted =
         ref_anchor.is_some_and(|(x, y)| select_until_toast(&mut rig.ref_tui, x + 2, y));
-    std::thread::sleep(Duration::from_millis(300));
-    let ref_grid = rig.normalize(&rig.ref_tui.screen_text());
+    let ref_grid_raw = settle_bounded(&rig.ref_tui, Duration::from_millis(TOAST_SETTLE_CAP_MS));
+    let ref_grid = rig.normalize(&ref_grid_raw);
     // Diagnostic ONLY (no assertion — W12): whether the rust side ever
     // painted the toast (distinguishes "never copied" from capture
     // timing).

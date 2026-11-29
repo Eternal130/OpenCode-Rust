@@ -56,8 +56,9 @@ mod realchain_harness;
 
 use realchain_harness::{
     default_pace, dump_grid, export_grid_diff, lane_lock, normalize_grid, ref_lane_skip_reason,
-    ref_service_stop, ref_stage, ref_tui_spawn, sandbox, service_start, service_stop, worktree_dir,
-    Gateway, LaneGuard, RefStage, Sandbox, TuiProcess, WORDMARK,
+    ref_service_stop, ref_stage, ref_tui_spawn, sandbox, service_start, service_stop,
+    settle_bounded, worktree_dir, Gateway, LaneGuard, RefStage, Sandbox, TuiProcess,
+    TOAST_SETTLE_CAP_MS, WORDMARK,
 };
 use std::time::{Duration, Instant};
 
@@ -399,18 +400,25 @@ fn stw11_doubleclick_word_select_pair() {
     let ref_anchor = find_needle(&rig.ref_tui, "REALCHAIN-REPLAY-OK");
     let (rust_toast, rust_reply_row) =
         rust_anchor.map_or((false, 0), |(x, y)| word_select_until_toast(&mut rig.rust_tui, x, y));
-    std::thread::sleep(Duration::from_millis(300));
+    // G-599 (iii) TOAST gate — the toast needle has landed on this end
+    // (`word_select_until_toast`'s wait); the blind 300 ms beat
+    // becomes a bounded paint-settle capped at a third of the toast
+    // TTL (5 s on both ends: the ref's `duration={5000}` default,
+    // packages/ui/src/feedback/toast/toast.tsx:61; the port's
+    // TOAST_DEFAULT_DURATION_MS, crates/oc-tui/src/components/toast.rs:76)
+    // — capture_settled's 2.5 s window could outlive the face.
+    let rust_screen = settle_bounded(&rig.rust_tui, Duration::from_millis(TOAST_SETTLE_CAP_MS));
     let rust_grid = format!(
         "{}== style map (reply row ±1) ==\n{}",
-        rig.rust_tui.screen_text(),
+        rust_screen,
         style_map(&rig.rust_tui, rust_reply_row)
     );
     let (ref_toast, ref_reply_row) =
         ref_anchor.map_or((false, 0), |(x, y)| word_select_until_toast(&mut rig.ref_tui, x, y));
-    std::thread::sleep(Duration::from_millis(300));
+    let ref_screen = settle_bounded(&rig.ref_tui, Duration::from_millis(TOAST_SETTLE_CAP_MS));
     let ref_grid = format!(
         "{}== style map (reply row ±1) ==\n{}",
-        rig.ref_tui.screen_text(),
+        ref_screen,
         style_map(&rig.ref_tui, ref_reply_row)
     );
     // Diagnostic ONLY (no assertion — W12): whether the rust side
@@ -485,20 +493,23 @@ fn stw13_g601_word_boundary_pair() {
         let rust_anchor = find_needle(&rig.rust_tui, needle);
         let (rust_toast, rust_row) = rust_anchor
             .map_or((false, 0), |(x, y)| word_select_until_toast(&mut rig.rust_tui, x + offset, y));
-        std::thread::sleep(Duration::from_millis(300));
+        // G-599 (iii) TOAST gate — bounded paint-settle (a third of the
+        // 5 s TTL) replaces the blind 300 ms beat (same gate as the
+        // stw11-wordselect state above).
+        let rust_screen = settle_bounded(&rig.rust_tui, Duration::from_millis(TOAST_SETTLE_CAP_MS));
         let rust_grid = format!(
             "{}== style map (token row ±1) ==\n{}",
-            rig.rust_tui.screen_text(),
+            rust_screen,
             style_map(&rig.rust_tui, rust_row)
         );
         let ref_anchor = find_needle(&rig.ref_tui, needle);
         let (ref_toast, ref_row) = ref_anchor
             .map_or((false, 0), |(x, y)| word_select_until_toast(&mut rig.ref_tui, x + offset, y));
         ref_toasts.push((state, ref_toast));
-        std::thread::sleep(Duration::from_millis(300));
+        let ref_screen = settle_bounded(&rig.ref_tui, Duration::from_millis(TOAST_SETTLE_CAP_MS));
         let ref_grid = format!(
             "{}== style map (token row ±1) ==\n{}",
-            rig.ref_tui.screen_text(),
+            ref_screen,
             style_map(&rig.ref_tui, ref_row)
         );
         let rust_grid = rig.normalize(&rust_grid);

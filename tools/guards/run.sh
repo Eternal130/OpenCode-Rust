@@ -26,6 +26,8 @@ GUARDS=(
   error_envelope
   recorded_local
   orphan_daemon
+  store_arm_liveness
+  register_consistency
 )
 
 extra=""

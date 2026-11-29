@@ -206,13 +206,19 @@ fn walkdir_shallow(root: &Path) -> Vec<std::fs::DirEntry> {
 }
 
 /// One `.test-logs` artifact file per harness instance.
+/// G-599 (iv)b/WP4 — the stamp is unix MILLISECONDS plus the pid
+/// (`t9-{tag}-{millis}-{pid}-t9w1.log`): two gateways of one family
+/// tag started in the same SECOND shared one file under the old
+/// seconds-only stamp (the stw13 discovery, register G-599 (iv)) —
+/// same-millisecond collisions remain impossible across processes
+/// (distinct pids) and vanishingly rare within one.
 fn log_file(tag: &str) -> PathBuf {
-    let dir = worktree_root().join(".test-logs");
+    let dir = reports_root().join(".test-logs");
     let _ = std::fs::create_dir_all(&dir);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    dir.join(format!("t9-{tag}-{stamp}-t9w1.log"))
+        .map_or(0, |since| since.as_millis());
+    dir.join(format!("t9-{tag}-{stamp}-{}-t9w1.log", std::process::id()))
 }
 
 /// The cross-process lane lock (nextest = one process per test; a
@@ -2324,6 +2330,166 @@ pub fn capture_transient(tui: &TuiProcess) -> String {
     tui.screen_text()
 }
 
+/// G-599 (iii)/WP1 — the TOAST-state bounded settle: poll the grid and
+/// return once it is unchanged for four polls (~240 ms), never later
+/// than `cap` — the caller passes at most a THIRD of the toast TTL so
+/// the settle can never outlive the face (the TTL is 5 s on BOTH
+/// ends: the ref's `duration={5000}` default,
+/// packages/ui/src/feedback/toast/toast.tsx:61; the port's
+/// `TOAST_DEFAULT_DURATION_MS = 5000`, crates/oc-tui/src/components/
+/// toast.rs:76). NEVER `capture_settled`/`capture_settled_pair` for a
+/// toast state: their 2.5 s certification window can outlive the
+/// toast (the face lives TTL seconds from ITS first paint, not from
+/// the capture's start). No quiescence marks — the toast states'
+/// reports keep their raw-capture annotation.
+pub fn settle_bounded(tui: &TuiProcess, cap: Duration) -> String {
+    let start = Instant::now();
+    let mut last = tui.screen_text();
+    let mut stable_since = Instant::now();
+    let window = Duration::from_millis(4 * SETTLE_POLL_MS);
+    loop {
+        if start.elapsed() >= cap {
+            return tui.screen_text();
+        }
+        std::thread::sleep(Duration::from_millis(SETTLE_POLL_MS));
+        let grid = tui.screen_text();
+        if grid != last {
+            stable_since = Instant::now();
+            last = grid;
+        } else if stable_since.elapsed() >= window {
+            return grid;
+        }
+    }
+}
+
+/// The toast-state settle cap: a third of the 5 s TTL (the caller may
+/// pass less; never more — the face must survive the settle).
+pub const TOAST_SETTLE_CAP_MS: u64 = 5_000 / 3;
+
+// ---------------------------------------------------------------------------
+// G-599 (iii)/WP6d — the wide-geom phase-B capture, extracted from
+// realchain_pair.rs's `capture_phase_b` closure so the wait/score
+// logic is a function of an injected screen reader, clock and sleeper
+// (unit-testable without a PTY).
+// ---------------------------------------------------------------------------
+
+/// The phase-B wait window (`realchain_pair.rs`'s original 10 s cap).
+pub const PHASE_B_WINDOW_MS: u64 = 10_000;
+
+/// The first-paint watch bound (the narrow legs' `capture_boot_face`
+/// bound — an end still blank this long after spawn is a CAPTURE
+/// FAILURE, not a face).
+pub const PHASE_B_FIRST_PAINT_CAP_MS: u64 = 30_000;
+
+/// The wide-geom phase-B capture's outcome.
+#[derive(Debug, Clone)]
+pub struct PhaseBCapture {
+    /// The captured grid — `None` when the end NEVER PAINTED (the
+    /// all-blank initial screen must never export as a state).
+    pub grid: Option<String>,
+    /// Milliseconds from capture start to the end's FIRST PAINT (the
+    /// first non-blank screen read); `None` when it never painted.
+    pub first_paint_ms: Option<u128>,
+    /// Total milliseconds the capture waited.
+    pub waited_ms: u128,
+    /// How the capture returned: `"phase-B"`, `"best"`, `"cap"`, or
+    /// `"never-painted"`.
+    pub returned_on: &'static str,
+}
+
+/// The wide-geom phase-B capture (G-599(ii)'s reworked wide-class
+/// gate), extracted as a pure function of an injected screen reader,
+/// clock and sleeper. G-599 (iii)/WP6d — the phase-B window starts at
+/// the end's FIRST PAINT (the first non-blank screen read), not at
+/// spawn: the gate's first realchain batch spawns several refs
+/// simultaneously right after the test build (cold page cache), and
+/// a spawn-measured 10 s window can expire while the end has painted
+/// NOTHING — the capture would then export the all-blank initial
+/// screen as a state (the 40-byte geom160-home0 ref frame of the
+/// stclk closure chain). An end still blank
+/// [`PHASE_B_FIRST_PAINT_CAP_MS`] after the capture start is a
+/// CAPTURE FAILURE, not a face: the capture returns NO grid and
+/// reports `never-painted` (the caller exports one labeled survey
+/// row, never a blank-grid comparison).
+pub fn phase_b_capture_with(
+    mut read: impl FnMut() -> String,
+    clock: impl Fn() -> Instant,
+    mut sleep: impl FnMut(Duration),
+    is_phase_b: impl Fn(&str) -> bool,
+    score: impl Fn(&str) -> u32,
+) -> PhaseBCapture {
+    let start = clock();
+    let first_paint_cap = Duration::from_millis(PHASE_B_FIRST_PAINT_CAP_MS);
+    let window = Duration::from_millis(PHASE_B_WINDOW_MS);
+    // Phase 0 — the first-paint watch (30 s from the capture start ≈
+    // spawn, the narrow legs' `capture_boot_face` bound).
+    let paint_at;
+    let seed;
+    loop {
+        let grid = read();
+        if !is_blank_grid(&grid) {
+            paint_at = clock();
+            seed = grid;
+            break;
+        }
+        if clock().duration_since(start) >= first_paint_cap {
+            let waited = clock().duration_since(start).as_millis();
+            return PhaseBCapture {
+                grid: None,
+                first_paint_ms: None,
+                waited_ms: waited,
+                returned_on: "never-painted",
+            };
+        }
+        sleep(Duration::from_millis(100));
+    }
+    let first_paint_ms = paint_at.duration_since(start).as_millis();
+    // Phase 1 — the phase-B wait, measured FROM FIRST PAINT.
+    if is_phase_b(&seed) {
+        let waited = paint_at.duration_since(start).as_millis();
+        return PhaseBCapture {
+            grid: Some(seed),
+            first_paint_ms: Some(first_paint_ms),
+            waited_ms: waited,
+            returned_on: "phase-B",
+        };
+    }
+    let mut best: (u32, String) = (score(&seed), seed);
+    loop {
+        let grid = read();
+        if is_phase_b(&grid) {
+            let waited = clock().duration_since(start).as_millis();
+            return PhaseBCapture {
+                grid: Some(grid),
+                first_paint_ms: Some(first_paint_ms),
+                waited_ms: waited,
+                returned_on: "phase-B",
+            };
+        }
+        let value = score(&grid);
+        if value > best.0 {
+            best = (value, grid);
+        }
+        if clock().duration_since(paint_at) > window {
+            let waited = clock().duration_since(start).as_millis();
+            return PhaseBCapture {
+                grid: Some(best.1),
+                first_paint_ms: Some(first_paint_ms),
+                waited_ms: waited,
+                returned_on: if best.0 > 0 { "best" } else { "cap" },
+            };
+        }
+        sleep(Duration::from_millis(100));
+    }
+}
+
+/// A grid is BLANK when every line is empty or whitespace-only (the
+/// pre-first-paint initial screen — e.g. the 40-byte all-blank ref
+/// frame the stclk closure chain exported for geom160-home0).
+fn is_blank_grid(grid: &str) -> bool {
+    grid.lines().all(|line| line.trim().is_empty())
+}
+
 // ---------------------------------------------------------------------------
 // slowE — the PAIR-CONCURRENT capture + the remark replay API.
 //
@@ -2435,9 +2601,15 @@ pub fn normalization_names() -> Vec<String> {
 /// (`t9w1…-geom160ref`, the geom160-home0-path-ellipsis-unreexpanded
 /// shape). The HEAD is the longest row-suffix before the ellipsis
 /// that equals the root's PREFIX; the TAIL is the longest row-prefix
-/// after it that equals the root's SUFFIX; a genuine truncation
-/// carries a meaningful head (≥4), a non-empty tail, and at least one
-/// hidden middle char — the span is replaced with the full root (the
+/// after it that equals the root's SUFFIX. G-599 (iii)/WP6a — the
+/// TAIL-LESS form (hr599): the ref's truncation can cut INSIDE the
+/// root's LAST component and lose the tail entirely
+/// (`t9w1-489858-v22ama…/project` with the root
+/// `t9w1-489858-v22amar` — the v22a-marquee footer), so a non-empty
+/// tail is NO LONGER required: a genuine truncation carries a
+/// meaningful head (≥4) and at least one hidden middle char
+/// (`head + tail < root.len()` — with an empty tail the whole root
+/// suffix is hidden) — the span is replaced with the full root (the
 /// `sandbox-roots` substitution then fires). `true` when any
 /// replacement landed.
 fn reexpand_midtag_ellipsis(row: &mut String, roots: &[&str]) -> bool {
@@ -2468,7 +2640,10 @@ fn reexpand_midtag_ellipsis(row: &mut String, roots: &[&str]) -> bool {
             }
             // The tail: the largest t with row[at+3..at+3+t] ==
             // root[root.len()-t..] (a prefix of the row's
-            // post-ellipsis bytes that is a suffix of the root).
+            // post-ellipsis bytes that is a suffix of the root). May
+            // be ZERO — the tail-less form (WP6a): the truncation cut
+            // inside the root's last component and everything after
+            // the ellipsis lies OUTSIDE the root (`…/project`).
             let mut tail = 0usize;
             let rest = row_len.saturating_sub(at + WIDTH);
             for t in (1..=rest.min(root.len())).rev() {
@@ -2479,7 +2654,23 @@ fn reexpand_midtag_ellipsis(row: &mut String, roots: &[&str]) -> bool {
                     break;
                 }
             }
-            if head >= 4 && tail >= 1 && head + tail < root.len() {
+            // WP6a — the TAIL-LESS form fires only when the
+            // post-ellipsis remainder does NOT continue the root: it
+            // must be empty or start with a character outside the
+            // root's component charset (`/…`, ` …`, `· …`). A
+            // remainder starting with `-`/alnum is a MID-COMPONENT
+            // cut whose right part still belongs to the root — that
+            // is the TAIL form's job (the correct root's own tail
+            // match) — and a head-only match against a SIBLING root
+            // sharing the pid prefix would mis-expand
+            // (`t9w1…-geom160ref` against the marquee root).
+            let remainder = &row[at + WIDTH..];
+            let continues_root = remainder
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            let tailless_ok = tail == 0 && !continues_root;
+            if head >= 4 && head + tail < root.len() && (tail >= 1 || tailless_ok) {
                 *row = format!("{}{}{}", &row[..at - head], root, &row[at + WIDTH + tail..]);
                 fired = true;
                 search_from = at - head + root.len();
@@ -2830,14 +3021,58 @@ fn replace_clocks(row: &str) -> String {
     out
 }
 
+/// The repository root derived from `env!("CARGO_MANIFEST_DIR")` — the
+/// tree that COMPILED this test binary (`crates/oc-tui` → up three:
+/// oc-tui, crates, root).
+fn manifest_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+/// G-599 (iv)b/WP3 — resolve a candidate root to itself when it is
+/// ALIVE, otherwise to the fallback: alive means both `<root>/.git`
+/// (a FILE in a linked worktree, a DIRECTORY in the main checkout)
+/// and `<root>/crates/oc-tui/Cargo.toml` exist. A binary compiled in
+/// a DELETED worktree must never resolve to the dead path — that is
+/// the ENOENT trap of GAPS line 38 (a zombie `.worktrees/<n>/`
+/// directory must not be `create_dir_all`-ed back to life).
+fn resolve_alive_root(candidate: &Path, fallback: &Path) -> PathBuf {
+    let alive =
+        candidate.join(".git").exists() && candidate.join("crates/oc-tui/Cargo.toml").is_file();
+    if alive {
+        candidate.to_path_buf()
+    } else {
+        fallback.to_path_buf()
+    }
+}
+
+/// G-599 (iv)b/WP3 — ONE resolver for every `.test-logs` artifact path
+/// the harness EXPORTS: the repository root of the tree that compiled
+/// this test binary when that tree is alive, otherwise `worktree_root()`
+/// (the main checkout — the va10 redirect, kept as the fallback so a
+/// binary compiled in a since-deleted worktree still finds a live
+/// tree). `worktree_root()` itself and the other redirects
+/// (`ref_root_default`, `bun_runtime`, the test-binary resolver) stay
+/// exactly as they were — their redirect is deliberate (GAPS lines 38
+/// and 107).
+fn reports_root() -> PathBuf {
+    resolve_alive_root(&manifest_root(), &worktree_root())
+}
+
 /// Dump a grid to `.test-logs` unconditionally (forensics before the
-/// asserts run).
+/// asserts run). G-599/WP4 — the stamp is unix MILLISECONDS (tools
+/// sort these by mtime and take the stamp as the LAST field — the
+/// shape is kept, only the resolution changes so two dumps in the
+/// same second no longer share a name).
 pub fn dump_grid(name: &str, grid: &str) {
-    let dir = worktree_root().join(".test-logs");
+    let dir = reports_root().join(".test-logs");
     let _ = std::fs::create_dir_all(&dir);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
+        .map_or(0, |since| since.as_millis());
     let _ = std::fs::write(dir.join(format!("t9-pair-{name}-{stamp}.txt")), grid);
 }
 
@@ -2853,32 +3088,54 @@ pub fn dump_grid(name: &str, grid: &str) {
 // ---------------------------------------------------------------------------
 
 /// The diff-report directory (consumed by adjudicate.py).
+/// G-599 (iv)b/WP3 — the reports land in the tree that RAN them:
+/// `reports_root()` (the alive manifest root) instead of the
+/// `worktree_root()` redirect, so a lane's exports no longer overwrite
+/// the main checkout's reports and the lane's own adjudicate finds
+/// its own directory.
 fn diff_report_dir() -> PathBuf {
-    worktree_root().join(".test-logs/diff-reports")
+    reports_root().join(".test-logs/diff-reports")
 }
 
-fn tree_hash() -> String {
-    // Absolute fallbacks: the test process may run under a scrubbed
-    // PATH (dev-gate's systemd scope).
+/// G-599 (iv)b/WP6b — `git rev-parse HEAD` in the root, with the git
+/// call injectable so the binding is unit-testable. The root is
+/// `reports_root()`: the hash must describe the tree whose code
+/// produced the export — the SAME alive-manifest-root logic as the
+/// export location (GAPS 2.2#5: a baseline is bound to the tree that
+/// produced it; a worktree lane's reports used to carry main's HEAD
+/// through the `worktree_root()` redirect).
+fn tree_hash_with(root: &Path, rev_parse: impl Fn(&Path) -> Option<String>) -> String {
+    if let Some(hash) = rev_parse(root) {
+        return hash;
+    }
+    // M-2: leave a trace — a silent "unknown" binds the report
+    // to no tree and voids baseline discipline (2.2#5).
+    eprintln!(
+        "realchain export: tree_hash unavailable (git rev-parse failed in {})",
+        root.display()
+    );
+    "unknown".to_owned()
+}
+
+/// `git rev-parse HEAD` with the absolute program fallbacks (the test
+/// process may run under a scrubbed PATH — dev-gate's systemd scope).
+fn git_rev_parse_at(root: &Path) -> Option<String> {
     for program in ["git", "/usr/bin/git", "/usr/local/bin/git"] {
         if let Ok(output) = std::process::Command::new(program)
-            .arg("rev-parse")
-            .arg("HEAD")
-            .current_dir(worktree_root())
+            .args(["rev-parse", "HEAD"])
+            .current_dir(root)
             .output()
         {
             if output.status.success() {
-                return String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                return Some(String::from_utf8_lossy(&output.stdout).trim().to_owned());
             }
         }
     }
-    // M-2: leave a trace — a silent "unknown" binds the report to no
-    // tree and voids baseline discipline (2.2#5).
-    eprintln!(
-        "realchain export: tree_hash unavailable (git rev-parse failed in {})",
-        worktree_root().display()
-    );
-    "unknown".to_owned()
+    None
+}
+
+fn tree_hash() -> String {
+    tree_hash_with(&reports_root(), git_rev_parse_at)
 }
 
 fn now_ts() -> u64 {
@@ -3032,5 +3289,291 @@ fn write_diff_report(
         let _ = writeln!(text, "attached screen: see {base}.screen.txt");
         let _ = std::fs::write(dir.join(format!("{base}.screen.txt")), screen);
     }
-    let _ = std::fs::write(dir.join(format!("{base}.txt")), text);
+    let _ = std::fs::write(dir.join(format!("{base}.txt")), &text);
+    // G-599 (iv)/WP5d — ARCHIVE: only the newest export per state
+    // survives the overwrite above, so the evidence an adjudication
+    // rests on must be COPIED aside — the 2026-11-29 re-triage carries
+    // six CANNOT TELL entries precisely because the divergent export
+    // they described was overwritten before anyone read it. A
+    // DIVERGENT export copies its .txt into the per-state archive
+    // folder (`diff-reports/archive/<scenario>-<state>/<millis>.txt`
+    // — the folder IS the pruning scope), pruned to the newest 20
+    // copies (millisecond stamps sort lexically; fixed-width for the
+    // next ~250 years).
+    if !divergences.is_empty() {
+        let archive_dir = dir.join("archive").join(&base);
+        let _ = std::fs::create_dir_all(&archive_dir);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis());
+        let _ = std::fs::write(archive_dir.join(format!("{stamp}.txt")), &text);
+        if let Ok(entries) = std::fs::read_dir(&archive_dir) {
+            let mut names: Vec<String> = entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".txt"))
+                .collect();
+            names.sort();
+            while names.len() > 20 {
+                let oldest = names.remove(0);
+                let _ = std::fs::remove_file(archive_dir.join(&oldest));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// G-599 (hr599) — the lane's unit tests. They live here (NOT in
+// realchain_harness_riders.rs — out of the lane's write scope) and are
+// PURE: no PTY, no fixed sleeps beyond the 3 ms log_file spacing, so
+// the riders file's duplication cost (16 targets × the riders' ~26.8 s
+// of fixed sleeps motivated the dedup) does not apply — each test is
+// sub-millisecond except tree_hash's two git spawns.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod g599_hr599_unit_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// WP4 — `log_file` stamps with unix SECONDS today: two gateways
+    /// of one family tag started in the same second share one file
+    /// (the stw13 discovery, register G-599 (iv)). The stamp must be
+    /// milliseconds plus the pid so same-second spawns never collide.
+    #[test]
+    fn g599_log_file_two_calls_same_second_differ() {
+        let first = log_file("gw");
+        std::thread::sleep(Duration::from_millis(3));
+        let second = log_file("gw");
+        assert_ne!(first, second, "two log_file calls in the same second must not share a path");
+        let name = second.file_name().unwrap().to_string_lossy().into_owned();
+        let pid = std::process::id();
+        assert!(name.contains(&format!("-{pid}-")), "the log stamp must embed the pid ({name})");
+    }
+
+    /// WP6a — the ref's native truncation can cut INSIDE the sandbox
+    /// root's LAST component and lose the tail entirely (the
+    /// v22a-marquee footer: `t9w1-489858-v22ama…/project` with the
+    /// root `t9w1-489858-v22amar`): the re-expansion must fire on the
+    /// head-only form too, so `sandbox-roots` can substitute the full
+    /// root on the ref side exactly as it does on the rust side.
+    #[test]
+    fn g599_ellipsis_tailless_midtag_reexpands() {
+        let marquee_root = "/tmp/opencode/t9w1-489858-v22amar";
+        let geom_root = "/tmp/opencode/t9w1-489858-geom160ref";
+        let roots = [marquee_root, geom_root];
+        // The tail-less form (WP6a's defect: no TAIL equals the root's
+        // suffix, so the stw13 re-expansion never fired on the ref
+        // side while the rust side normalized to `__ROOT__`).
+        let tailless = normalize_grid("/tmp/opencode/t9w1-489858-v22ama…/project", &roots);
+        assert_eq!(tailless, "__ROOT__/project\n");
+        // The existing mid-tag form keeps working (the stw13 fix).
+        let midtag = normalize_grid("/tmp/opencode/t9w1…-geom160ref/project", &roots);
+        assert_eq!(midtag, "__ROOT__/project\n");
+        // The double-ellipsis prefix form + a tail-less final ellipsis.
+        let nested = normalize_grid("/…/openco…/t9w1-…/project", &roots);
+        assert_eq!(nested, "__ROOT__/project\n");
+        // NEGATIVE: an ellipsis whose head is not a root prefix stays
+        // untouched (the composer's `Ask anything…`).
+        let bare = normalize_grid("Ask anything…", &roots);
+        assert_eq!(bare, "Ask anything…\n");
+    }
+
+    /// WP6b — `tree_hash()` runs `git rev-parse HEAD` in
+    /// `worktree_root()` (the MAIN checkout after the `.worktrees/<n>`
+    /// redirect), so a worktree lane's diff reports carry main's HEAD
+    /// instead of the tree that produced them (GAPS 2.2#5: a baseline
+    /// binds to its tree). The hash must come from the tree that
+    /// COMPILED this binary.
+    #[test]
+    fn g599_tree_hash_binds_to_the_compiling_tree() {
+        let manifest_root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().to_path_buf();
+        let alive = manifest_root.join(".git").exists()
+            && manifest_root.join("crates/oc-tui/Cargo.toml").is_file();
+        if !alive {
+            eprintln!(
+                "G599 tree_hash: manifest root {} is not alive — binding unobservable",
+                manifest_root.display()
+            );
+            return;
+        }
+        let here = git_head_at(&manifest_root);
+        let fallback = git_head_at(&worktree_root());
+        if here == fallback {
+            eprintln!(
+                "G599 tree_hash: manifest HEAD == worktree_root() HEAD — binding unobservable \
+                 this run"
+            );
+            return;
+        }
+        assert_eq!(
+            tree_hash(),
+            here,
+            "tree_hash() must report the HEAD of the tree that compiled this binary ({}), not \
+             worktree_root()'s ({})",
+            manifest_root.display(),
+            worktree_root().display()
+        );
+    }
+
+    /// `git rev-parse HEAD` at an arbitrary root (the ground truth for
+    /// the tree_hash binding test).
+    fn git_head_at(root: &Path) -> String {
+        for program in ["git", "/usr/bin/git", "/usr/local/bin/git"] {
+            if let Ok(output) = std::process::Command::new(program)
+                .args(["rev-parse", "HEAD"])
+                .current_dir(root)
+                .output()
+            {
+                if output.status.success() {
+                    return String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                }
+            }
+        }
+        panic!("git rev-parse HEAD failed in {}", root.display());
+    }
+
+    /// WP3 — the resolver's three cases: an alive linked worktree (`.git`
+    /// is a FILE) resolves to itself; a dead path falls back (the ENOENT
+    /// trap — a binary compiled in a deleted worktree must never resolve
+    /// to the zombie path); the main checkout (`.git` is a DIRECTORY)
+    /// resolves to itself.
+    #[test]
+    fn g599_reports_root_resolver_three_cases() {
+        let tmp = std::env::temp_dir().join(format!("t9-g599-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        // 1. An ALIVE linked worktree.
+        let worktree = tmp.join(".worktrees").join("lane");
+        std::fs::create_dir_all(worktree.join("crates/oc-tui")).expect("mkdir");
+        std::fs::write(worktree.join(".git"), "gitdir: /somewhere\n").expect("git file");
+        std::fs::write(worktree.join("crates/oc-tui/Cargo.toml"), "[package]\n").expect("manifest");
+        assert_eq!(
+            resolve_alive_root(&worktree, Path::new("/fallback")),
+            worktree,
+            "an alive worktree resolves to itself"
+        );
+        // 2. A DEAD path (a deleted worktree: no .git, no manifest).
+        let dead = tmp.join(".worktrees").join("gone");
+        std::fs::create_dir_all(&dead).expect("mkdir");
+        assert_eq!(
+            resolve_alive_root(&dead, Path::new("/fallback")),
+            PathBuf::from("/fallback"),
+            "a dead path falls back"
+        );
+        // A path with .git but NO crate manifest is not a repo root
+        // either (half-alive = dead).
+        let half = tmp.join(".worktrees").join("half");
+        std::fs::create_dir_all(&half).expect("mkdir");
+        std::fs::write(half.join(".git"), "gitdir: /somewhere\n").expect("git file");
+        assert_eq!(
+            resolve_alive_root(&half, Path::new("/fallback")),
+            PathBuf::from("/fallback"),
+            "a root without the crate manifest falls back"
+        );
+        // 3. The MAIN checkout shape: `.git` is a DIRECTORY.
+        let main = tmp.join("main-checkout");
+        std::fs::create_dir_all(main.join(".git")).expect("mkdir");
+        std::fs::create_dir_all(main.join("crates/oc-tui")).expect("mkdir");
+        std::fs::write(main.join("crates/oc-tui/Cargo.toml"), "[package]\n").expect("manifest");
+        assert_eq!(
+            resolve_alive_root(&main, Path::new("/fallback")),
+            main,
+            "the main checkout resolves to itself"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// WP6b — the hash comes from the root the resolver picks (the git
+    /// call is injectable): an alive manifest root reports THAT root's
+    /// HEAD; a dead one reports the fallback's; a failing git call
+    /// leaves the M-2 trace value.
+    #[test]
+    fn g599_tree_hash_uses_the_resolved_root() {
+        let tmp = std::env::temp_dir().join(format!("t9-g599-treehash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let worktree = tmp.join(".worktrees").join("lane");
+        std::fs::create_dir_all(worktree.join("crates/oc-tui")).expect("mkdir");
+        std::fs::write(worktree.join(".git"), "gitdir: /somewhere\n").expect("git file");
+        std::fs::write(worktree.join("crates/oc-tui/Cargo.toml"), "[package]\n").expect("manifest");
+        let rev_parse =
+            |root: &Path| -> Option<String> { Some(format!("head-of-{}", root.display())) };
+        // Alive: the manifest root's OWN head.
+        assert_eq!(
+            tree_hash_with(&resolve_alive_root(&worktree, Path::new("/fallback")), rev_parse),
+            format!("head-of-{}", worktree.display())
+        );
+        // Dead: the fallback's head — the hash describes the tree that
+        // actually produced the export.
+        let dead = tmp.join(".worktrees").join("gone");
+        std::fs::create_dir_all(&dead).expect("mkdir");
+        assert_eq!(
+            tree_hash_with(&resolve_alive_root(&dead, Path::new("/fallback")), rev_parse),
+            "head-of-/fallback"
+        );
+        // A failing git call: the "unknown" trace value (M-2).
+        assert_eq!(tree_hash_with(&worktree, |_| None), "unknown");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// WP6d — a synthetic reader that is BLANK for the first 12 s (a
+    /// cold ref under the first gate batch's load), then paints the
+    /// phase-B face. The capture must return the phase-B grid — the
+    /// unfixed window (10 s from SPAWN) returned the blank best grid
+    /// (the 40-byte geom160-home0 ref frame of the stclk closure).
+    #[test]
+    fn g599_phase_b_blank_then_paint_returns_phase_b_grid() {
+        const PHASE_B_GRID: &str = "█▀▀█ hero wordmark\nBuild · claude\nshift+tab hints row";
+        let reads = Cell::new(0usize);
+        let now = Cell::new(Instant::now());
+        let step = Duration::from_millis(100);
+        let read = || {
+            let n = reads.get();
+            reads.set(n + 1);
+            now.set(now.get() + step);
+            if n < 120 {
+                " \n \n \n".to_owned()
+            } else {
+                PHASE_B_GRID.to_owned()
+            }
+        };
+        let clock = || now.get();
+        let sleep = |_| {};
+        let is_phase_b = |grid: &str| grid.contains("shift+tab");
+        let score = |grid: &str| grid.lines().filter(|l| !l.trim().is_empty()).count() as u32;
+        let outcome = phase_b_capture_with(read, clock, sleep, is_phase_b, score);
+        let grid = outcome.grid.as_deref().unwrap_or("<never painted>");
+        assert!(
+            grid.contains("shift+tab"),
+            "the phase-B grid must be captured (got {grid:?}, returned_on={})",
+            outcome.returned_on
+        );
+    }
+
+    /// WP6d — a reader that NEVER paints: still blank 30 s after spawn
+    /// is a CAPTURE FAILURE, not a face — the capture must report
+    /// `never-painted` and return NO grid (a blank grid against a
+    /// painted one is not a comparison).
+    #[test]
+    fn g599_phase_b_never_paints_reports_never_painted() {
+        let now = Cell::new(Instant::now());
+        let step = Duration::from_millis(100);
+        let read = || {
+            now.set(now.get() + step);
+            " \n \n \n".to_owned()
+        };
+        let clock = || now.get();
+        let sleep = |_| {};
+        let is_phase_b = |grid: &str| grid.contains("shift+tab");
+        let score = |grid: &str| grid.lines().filter(|l| !l.trim().is_empty()).count() as u32;
+        let outcome = phase_b_capture_with(read, clock, sleep, is_phase_b, score);
+        assert!(
+            outcome.grid.is_none(),
+            "a never-painted end must return no grid (got {:?})",
+            outcome.grid
+        );
+        assert_eq!(
+            outcome.returned_on, "never-painted",
+            "a never-painted end is a capture failure, not a face"
+        );
+    }
 }

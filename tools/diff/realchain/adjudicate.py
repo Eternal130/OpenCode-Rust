@@ -58,6 +58,20 @@ def load_registry(path: Path) -> list[dict]:
     return entries
 
 
+# G-599 (iv)a — the timing-token mask of the `timing_only` shape: every
+# `__[A-Z]+__` token (`__MS__` / `__SECS__` / `__TOKS__` …) becomes
+# `__T__` and every ASCII digit run becomes `#`. Two rows that differ
+# ONLY in their timing values mask equal; a structural displacement
+# (a `┃` row against a meta row) never does — the over-broad
+# `any_contains` family absorbed exactly that (the 18:49 run).
+_TIMING_TOKEN_RE = re.compile(r"__[A-Z]+__")
+_DIGIT_RUN_RE = re.compile(r"[0-9]+")
+
+
+def timing_mask(text: str) -> str:
+    return _DIGIT_RUN_RE.sub("#", _TIMING_TOKEN_RE.sub("__T__", text))
+
+
 def shape_matches(shape: dict, ref: str, rust: str) -> bool:
     kind = shape.get("kind", "substring")
 
@@ -74,6 +88,13 @@ def shape_matches(shape: dict, ref: str, rust: str) -> bool:
             any(needle in haystack for haystack in haystacks) for needle in needles
         )
 
+    # G-599 (iv)a — the optional boolean `timing_only` clause: the row
+    # matches only when the two sides mask equal (a pure timing-value
+    # flip). It ANDs with the other clauses below; a shape carrying
+    # ONLY `timing_only` still matches (it is a positive clause).
+    if shape.get("timing_only") and timing_mask(ref) != timing_mask(rust):
+        return False
+
     if shape.get("ref_contains") and not contains(shape["ref_contains"], [ref]):
         return False
     if shape.get("rust_contains") and not contains(shape["rust_contains"], [rust]):
@@ -85,10 +106,18 @@ def shape_matches(shape: dict, ref: str, rust: str) -> bool:
     if shape.get("ref_missing") and contains(shape["ref_missing"], [ref]):
         return False
     # A shape with no positive/negative clause matches nothing (guard
-    # against accidentally-blank registry entries matching the world).
+    # against accidentally-blank registry entries matching the world);
+    # `timing_only` is a positive clause and counts.
     return any(
         key in shape
-        for key in ("ref_contains", "rust_contains", "any_contains", "rust_missing", "ref_missing")
+        for key in (
+            "ref_contains",
+            "rust_contains",
+            "any_contains",
+            "rust_missing",
+            "ref_missing",
+            "timing_only",
+        )
     )
 
 

@@ -1,0 +1,47 @@
+[
+  {
+    "event": "tui.toast.show",
+    "class": "inbound-plugin",
+    "reason": "published by plugin guests on the wire, relayed by oc-server/src/plugins.rs publish_event (:2175) — the event name never appears as a publisher-side source literal; end-to-end test oc-server/tests/be1_lane.rs:414"
+  },
+  {
+    "event": "tui.command.execute",
+    "class": "inbound-plugin",
+    "reason": "published by plugin guests on the wire, relayed by oc-server/src/plugins.rs publish_event (:2175) — the event name never appears as a publisher-side source literal; end-to-end test oc-server/tests/be1_lane.rs:407"
+  },
+  {
+    "event": "tui.session.select",
+    "class": "inbound-plugin",
+    "reason": "published by plugin guests on the wire, relayed by oc-server/src/plugins.rs publish_event (:2175) — the event name never appears as a publisher-side source literal"
+  },
+  {
+    "event": "installation.update-available",
+    "class": "ref-wire-capability",
+    "reason": "the REF publishes neither in production (server/src/process.ts:115-117 defines the callbacks; the only caller is server/test/process.test.ts:107); the port's publisher lives in oc-cli/src/handlers/serve.rs:196 — outside this guard's publisher scope by design"
+  },
+  {
+    "event": "installation.updated",
+    "class": "ref-wire-capability",
+    "reason": "the REF publishes neither in production (server/src/process.ts:115-117 defines the callbacks; the only caller is server/test/process.test.ts:108); the port's publisher lives in oc-cli/src/handlers/serve.rs:199 — outside this guard's publisher scope by design"
+  },
+  {
+    "event": "session.updated",
+    "class": "legacy-v1",
+    "reason": "the v1 wire surface — neither side publishes it (the store.rs arm pairs it with session.renamed, which plugins.rs does publish)"
+  },
+  {
+    "event": "message.updated",
+    "class": "legacy-v1",
+    "reason": "the v1 wire surface — neither side publishes it"
+  },
+  {
+    "event": "message.part.updated",
+    "class": "legacy-v1",
+    "reason": "the v1 wire surface — neither side publishes it"
+  },
+  {
+    "event": "session.idle",
+    "class": "pending-fix",
+    "reason": "G-605 — the TUI's only idle arm listens on the retired session.idle wire event (the engine emits session.execution.*); lane stred removes this entry when it adds the session.execution.* reducers"
+  }
+]

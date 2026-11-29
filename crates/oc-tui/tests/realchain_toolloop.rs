@@ -55,9 +55,9 @@
 mod realchain_harness;
 
 use realchain_harness::{
-    dump_grid, export_grid_diff, lane_lock, normalize_grid, ref_lane_skip_reason, ref_service_stop,
-    ref_stage, ref_tui_spawn, sandbox, service_start, service_stop, worktree_dir, Gateway,
-    LaneGuard, RefStage, Sandbox, TuiProcess, WORDMARK,
+    capture_settled_pair, dump_grid, export_grid_diff, lane_lock, normalize_grid,
+    ref_lane_skip_reason, ref_service_stop, ref_stage, ref_tui_spawn, sandbox, service_start,
+    service_stop, worktree_dir, Gateway, LaneGuard, RefStage, Sandbox, TuiProcess, WORDMARK,
 };
 use std::path::PathBuf;
 use std::process::Command;
@@ -342,14 +342,16 @@ fn tl_tool_loop_pair() {
     if !ref_done {
         dump_grid("tl-fail-ref-done", &rig.ref_tui.screen_text());
     }
-    // Settled-capture floor: the CONFIRM needle is the last content
-    // row; 1 s covers the trailing repaint (usage row) before the
-    // grid capture (was a 4 s blind sleep — the slowC dwell audit
-    // re-exported the EXACT pair grids byte-identical at 1 s).
-    std::thread::sleep(Duration::from_secs(1));
-
-    let ref_grid = rig.normalize(&rig.ref_tui.screen_text());
-    let rust_grid = rig.normalize(&rig.rust_tui.screen_text());
+    // G-599 (iii) — the CONFIRM face is a STEADY state: capture with
+    // the pair-concurrent settled capture (a 60 ms poll, a 2.5 s
+    // grid-stability window, a 10 s cap, realchain_harness.rs) instead
+    // of the blind 1 s sleep — the port paints in ≥100 ms passes, so
+    // one sleep beat assumed one paint pass (the slowC dwell audit's
+    // re-exported grids were byte-identical at 1 s, but the settled
+    // capture PROVES the stability instead of assuming it).
+    let (ref_raw, rust_raw) = capture_settled_pair(&rig.ref_tui, &rig.rust_tui);
+    let ref_grid = rig.normalize(&ref_raw);
+    let rust_grid = rig.normalize(&rust_raw);
     dump_grid("tl-toolloop-ref", &ref_grid);
     dump_grid("tl-toolloop-rust", &rust_grid);
     let rust_readme =

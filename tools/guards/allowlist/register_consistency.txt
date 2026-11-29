@@ -1,0 +1,4 @@
+# register_consistency allowlist — guardlib violation-id exceptions.
+# Normal state: EMPTY (a register inconsistency is red; there is no
+# legitimate form of an OPEN header carrying a closure).
+# Format: pattern | reason | ledger-id | owner | review-date
