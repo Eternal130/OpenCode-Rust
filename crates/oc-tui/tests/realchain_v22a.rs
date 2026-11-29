@@ -507,14 +507,13 @@ fn v22a_reconnecting_centering_pair() {
         if rust_seen && ref_seen {
             break;
         }
-        if std::time::Instant::now() > deadline {
-            panic!(
-                "V22A reconnecting RED: the loss overlays never landed (rust={rust_seen}, \
-                 ref={ref_seen}); rust screen:\n{}\nref screen:\n{}",
-                rig.rust_tui.screen_text(),
-                rig.ref_tui.screen_text()
-            );
-        }
+        assert!(
+            std::time::Instant::now() <= deadline,
+            "V22A reconnecting RED: the loss overlays never landed (rust={rust_seen}, \
+             ref={ref_seen}); rust screen:\n{}\nref screen:\n{}",
+            rig.rust_tui.screen_text(),
+            rig.ref_tui.screen_text()
+        );
         std::thread::sleep(Duration::from_millis(200));
     }
     let (ref_raw, rust_raw) = capture_settled_pair(&rig.ref_tui, &rig.rust_tui);

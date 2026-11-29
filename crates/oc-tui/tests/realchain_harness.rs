@@ -2346,7 +2346,7 @@ pub fn settle_bounded(tui: &TuiProcess, cap: Duration) -> String {
     let start = Instant::now();
     let mut last = tui.screen_text();
     let mut stable_since = Instant::now();
-    let window = Duration::from_millis(4 * SETTLE_POLL_MS as u64);
+    let window = Duration::from_millis(4 * SETTLE_POLL_MS);
     loop {
         if start.elapsed() >= cap {
             return tui.screen_text();
@@ -2665,9 +2665,10 @@ fn reexpand_midtag_ellipsis(row: &mut String, roots: &[&str]) -> bool {
             // sharing the pid prefix would mis-expand
             // (`t9w1…-geom160ref` against the marquee root).
             let remainder = &row[at + WIDTH..];
-            let continues_root = remainder.chars().next().is_some_and(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
-            });
+            let continues_root = remainder
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
             let tailless_ok = tail == 0 && !continues_root;
             if head >= 4 && head + tail < root.len() && (tail >= 1 || tailless_ok) {
                 *row = format!("{}{}{}", &row[..at - head], root, &row[at + WIDTH + tail..]);
@@ -3039,8 +3040,8 @@ fn manifest_root() -> PathBuf {
 /// the ENOENT trap of GAPS line 38 (a zombie `.worktrees/<n>/`
 /// directory must not be `create_dir_all`-ed back to life).
 fn resolve_alive_root(candidate: &Path, fallback: &Path) -> PathBuf {
-    let alive = candidate.join(".git").exists()
-        && candidate.join("crates/oc-tui/Cargo.toml").is_file();
+    let alive =
+        candidate.join(".git").exists() && candidate.join("crates/oc-tui/Cargo.toml").is_file();
     if alive {
         candidate.to_path_buf()
     } else {
@@ -3104,18 +3105,16 @@ fn diff_report_dir() -> PathBuf {
 /// produced it; a worktree lane's reports used to carry main's HEAD
 /// through the `worktree_root()` redirect).
 fn tree_hash_with(root: &Path, rev_parse: impl Fn(&Path) -> Option<String>) -> String {
-    match rev_parse(root) {
-        Some(hash) => hash,
-        None => {
-            // M-2: leave a trace — a silent "unknown" binds the report
-            // to no tree and voids baseline discipline (2.2#5).
-            eprintln!(
-                "realchain export: tree_hash unavailable (git rev-parse failed in {})",
-                root.display()
-            );
-            "unknown".to_owned()
-        }
+    if let Some(hash) = rev_parse(root) {
+        return hash;
     }
+    // M-2: leave a trace — a silent "unknown" binds the report
+    // to no tree and voids baseline discipline (2.2#5).
+    eprintln!(
+        "realchain export: tree_hash unavailable (git rev-parse failed in {})",
+        root.display()
+    );
+    "unknown".to_owned()
 }
 
 /// `git rev-parse HEAD` with the absolute program fallbacks (the test
@@ -3345,16 +3344,10 @@ mod g599_hr599_unit_tests {
         let first = log_file("gw");
         std::thread::sleep(Duration::from_millis(3));
         let second = log_file("gw");
-        assert_ne!(
-            first, second,
-            "two log_file calls in the same second must not share a path"
-        );
+        assert_ne!(first, second, "two log_file calls in the same second must not share a path");
         let name = second.file_name().unwrap().to_string_lossy().into_owned();
         let pid = std::process::id();
-        assert!(
-            name.contains(&format!("-{pid}-")),
-            "the log stamp must embed the pid ({name})"
-        );
+        assert!(name.contains(&format!("-{pid}-")), "the log stamp must embed the pid ({name})");
     }
 
     /// WP6a — the ref's native truncation can cut INSIDE the sandbox
@@ -3393,11 +3386,8 @@ mod g599_hr599_unit_tests {
     /// COMPILED this binary.
     #[test]
     fn g599_tree_hash_binds_to_the_compiling_tree() {
-        let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap()
-            .to_path_buf();
+        let manifest_root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().to_path_buf();
         let alive = manifest_root.join(".git").exists()
             && manifest_root.join("crates/oc-tui/Cargo.toml").is_file();
         if !alive {
@@ -3505,7 +3495,8 @@ mod g599_hr599_unit_tests {
         std::fs::create_dir_all(worktree.join("crates/oc-tui")).expect("mkdir");
         std::fs::write(worktree.join(".git"), "gitdir: /somewhere\n").expect("git file");
         std::fs::write(worktree.join("crates/oc-tui/Cargo.toml"), "[package]\n").expect("manifest");
-        let rev_parse = |root: &Path| -> Option<String> { Some(format!("head-of-{}", root.display())) };
+        let rev_parse =
+            |root: &Path| -> Option<String> { Some(format!("head-of-{}", root.display())) };
         // Alive: the manifest root's OWN head.
         assert_eq!(
             tree_hash_with(&resolve_alive_root(&worktree, Path::new("/fallback")), rev_parse),
@@ -3539,7 +3530,11 @@ mod g599_hr599_unit_tests {
             let n = reads.get();
             reads.set(n + 1);
             now.set(now.get() + step);
-            if n < 120 { " \n \n \n".to_owned() } else { PHASE_B_GRID.to_owned() }
+            if n < 120 {
+                " \n \n \n".to_owned()
+            } else {
+                PHASE_B_GRID.to_owned()
+            }
         };
         let clock = || now.get();
         let sleep = |_| {};

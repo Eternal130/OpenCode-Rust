@@ -55,9 +55,9 @@
 mod realchain_harness;
 
 use realchain_harness::{
-    capture_settled_pair, dump_grid, export_grid_diff, lane_lock, normalize_grid, ref_lane_skip_reason,
-    ref_service_stop, ref_stage, ref_tui_spawn, sandbox, service_start, service_stop, worktree_dir,
-    Gateway, LaneGuard, RefStage, Sandbox, TuiProcess, WORDMARK,
+    capture_settled_pair, dump_grid, export_grid_diff, lane_lock, normalize_grid,
+    ref_lane_skip_reason, ref_service_stop, ref_stage, ref_tui_spawn, sandbox, service_start,
+    service_stop, worktree_dir, Gateway, LaneGuard, RefStage, Sandbox, TuiProcess, WORDMARK,
 };
 use std::path::PathBuf;
 use std::process::Command;

@@ -1442,31 +1442,23 @@ fn geom_probe(tag: &str, scenario: &str, cols: u16, rows: u16) {
             || tui.screen_text(),
             Instant::now,
             std::thread::sleep,
-            &phase_b,
-            &phase_b_score,
+            |grid: &str| phase_b(grid),
+            |grid: &str| phase_b_score(grid),
         );
         eprintln!(
             "GEOM phase-B capture: scenario={scenario} state={state} end={end} \
              first_paint={} waited={}ms returned_on={} gateway_log={}",
-            capture
-                .first_paint_ms
-                .map_or_else(|| "never".to_owned(), |ms| format!("{ms}ms")),
+            capture.first_paint_ms.map_or_else(|| "never".to_owned(), |ms| format!("{ms}ms")),
             capture.waited_ms,
             capture.returned_on,
             gw_log.display()
         );
-        match capture.grid {
-            Some(grid) => Some(grid),
-            None => {
-                let label = format!("{end} first paint within 30 s of spawn");
-                export_survey(
-                    scenario,
-                    state,
-                    &[(label.as_str(), 1, 0)],
-                    None,
-                );
-                None
-            }
+        if let Some(grid) = capture.grid {
+            Some(grid)
+        } else {
+            let label = format!("{end} first paint within 30 s of spawn");
+            export_survey(scenario, state, &[(label.as_str(), 1, 0)], None);
+            None
         }
     };
     // slowF: the <=16-col leg takes a 2 s beat AFTER the "Ask" face —

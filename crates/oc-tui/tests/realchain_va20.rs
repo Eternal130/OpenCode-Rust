@@ -157,14 +157,13 @@ fn v20_reconnecting_five_row_pair() {
         if rust_seen && ref_seen {
             break;
         }
-        if std::time::Instant::now() > deadline {
-            panic!(
-                "V20 rig RED: the loss overlays never landed (rust={rust_seen}, ref={ref_seen}); \
-                 rust screen:\n{}\nref screen:\n{}",
-                rig.rust_tui.screen_text(),
-                rig.ref_tui.screen_text()
-            );
-        }
+        assert!(
+            std::time::Instant::now() <= deadline,
+            "V20 rig RED: the loss overlays never landed (rust={rust_seen}, ref={ref_seen}); \
+             rust screen:\n{}\nref screen:\n{}",
+            rig.rust_tui.screen_text(),
+            rig.ref_tui.screen_text()
+        );
         std::thread::sleep(Duration::from_millis(200));
     }
     // The five-row box is the face under test: the settled overlay

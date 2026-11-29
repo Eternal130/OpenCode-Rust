@@ -56,8 +56,9 @@ mod realchain_harness;
 
 use realchain_harness::{
     default_pace, dump_grid, export_grid_diff, lane_lock, normalize_grid, ref_lane_skip_reason,
-    ref_service_stop, ref_stage, ref_tui_spawn, sandbox, service_start, service_stop, settle_bounded,
-    worktree_dir, Gateway, LaneGuard, RefStage, Sandbox, TuiProcess, WORDMARK, TOAST_SETTLE_CAP_MS,
+    ref_service_stop, ref_stage, ref_tui_spawn, sandbox, service_start, service_stop,
+    settle_bounded, worktree_dir, Gateway, LaneGuard, RefStage, Sandbox, TuiProcess,
+    TOAST_SETTLE_CAP_MS, WORDMARK,
 };
 use std::time::{Duration, Instant};
 
@@ -406,8 +407,7 @@ fn stw11_doubleclick_word_select_pair() {
     // packages/ui/src/feedback/toast/toast.tsx:61; the port's
     // TOAST_DEFAULT_DURATION_MS, crates/oc-tui/src/components/toast.rs:76)
     // — capture_settled's 2.5 s window could outlive the face.
-    let rust_screen =
-        settle_bounded(&rig.rust_tui, Duration::from_millis(TOAST_SETTLE_CAP_MS));
+    let rust_screen = settle_bounded(&rig.rust_tui, Duration::from_millis(TOAST_SETTLE_CAP_MS));
     let rust_grid = format!(
         "{}== style map (reply row ±1) ==\n{}",
         rust_screen,
@@ -496,8 +496,7 @@ fn stw13_g601_word_boundary_pair() {
         // G-599 (iii) TOAST gate — bounded paint-settle (a third of the
         // 5 s TTL) replaces the blind 300 ms beat (same gate as the
         // stw11-wordselect state above).
-        let rust_screen =
-            settle_bounded(&rig.rust_tui, Duration::from_millis(TOAST_SETTLE_CAP_MS));
+        let rust_screen = settle_bounded(&rig.rust_tui, Duration::from_millis(TOAST_SETTLE_CAP_MS));
         let rust_grid = format!(
             "{}== style map (token row ±1) ==\n{}",
             rust_screen,
