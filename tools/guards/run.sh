@@ -28,6 +28,7 @@ GUARDS=(
   orphan_daemon
   store_arm_liveness
   register_consistency
+  nextest_profile_parity
 )
 
 extra=""

@@ -326,7 +326,7 @@ export default {
     // va21g (the controller's slow-audit addendum): the show-lifecycle
     // phases are TIMER-driven per end (no promise settle to chain —
     // the replace fires the previous phase's onClose), so the gaps
-    // SHRINK instead: 45 s of dead dwell per transition → 12 s (the
+    // SHRINK instead: 45 s of dead dwell per transition → 25 s (the
     // boot skew between the two TUIs stays inside the margin; the
     // marker needles complete at the slower end either way).
     setTimeout(() => {
@@ -724,10 +724,10 @@ fn v21b_select_arms_pair() {
 // ===========================================================================
 // Anchor 2 — dialog.show lifecycle: show#1 opens at t+6 s (the blank
 // row + the space-between header + the wrapping long row — G-510's
-// sub-semantics); show#2 replaces it at t+51 s (#1's onClose fires —
-// the close1 toast); set({size:"large"}) at t+96 s (the large toast);
-// set({centered:true}) at t+141 s (the ABSENT size resets to medium —
-// G-508; the centered toast); clear() at t+186 s (#2's onClose — the
+// sub-semantics); show#2 replaces it at t+31 s (#1's onClose fires —
+// the close1 toast); set({size:"large"}) at t+56 s (the large toast);
+// set({centered:true}) at t+81 s (the ABSENT size resets to medium —
+// G-508; the centered toast); clear() at t+106 s (#2's onClose — the
 // close2 toast). Every transition is toast-marked; the needle waits
 // absorb the boot skew.
 // ===========================================================================

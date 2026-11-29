@@ -28,7 +28,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, Context, Result};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -221,7 +221,122 @@ pub fn ensure_binary(
     Ok(binary.to_path_buf())
 }
 
+// ---------------------------------------------------------------------------
+// Binary freshness (lane gate1, 2026-11-29)
+// ---------------------------------------------------------------------------
+
+/// Freshness grace mirroring realchain's `ensure_fresh_binary`
+/// (`crates/oc-tui/tests/realchain_harness.rs`): mtime granularity +
+/// touch-vs-write skew — a source written within 2 s after the binary
+/// does not count as newer.
+const FRESHNESS_GRACE: Duration = Duration::from_secs(2);
+
+/// The staleness predicate as a PURE function of two mtimes: the binary
+/// is stale when the newest build source is more than
+/// [`FRESHNESS_GRACE`] newer than the binary itself.
+#[must_use]
+fn binary_is_stale(binary_mtime: SystemTime, newest_source_mtime: SystemTime) -> bool {
+    newest_source_mtime > binary_mtime + FRESHNESS_GRACE
+}
+
+/// Every file that participates in the server/CLI build, per the rule of
+/// realchain's `ensure_fresh_binary`: every `.rs` file and every
+/// `Cargo.toml` under `crates/` (the walker skips `target` / `tests` /
+/// `benches` / `examples` — build scripts are `.rs` files and are
+/// covered), plus the workspace `Cargo.toml` and `Cargo.lock`.
+fn build_source_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.join("crates")];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = entry.file_name();
+                let skipped =
+                    name == "target" || name == "tests" || name == "benches" || name == "examples";
+                if !skipped {
+                    stack.push(path);
+                }
+            } else {
+                let is_source = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+                    || entry.file_name() == "Cargo.toml";
+                if is_source {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    for name in ["Cargo.toml", "Cargo.lock"] {
+        let path = root.join(name);
+        if path.is_file() {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// The newest build source under `root` (path, mtime); `None` when
+/// nothing stat-able exists (no source can then be newer than the
+/// binary — treat as fresh).
+fn newest_build_source(root: &Path) -> Option<(PathBuf, SystemTime)> {
+    build_source_files(root)
+        .into_iter()
+        .filter_map(|path| {
+            let mtime = std::fs::metadata(&path).ok()?.modified().ok()?;
+            Some((path, mtime))
+        })
+        .max_by_key(|(_, mtime)| *mtime)
+}
+
+/// Compare an existing binary against the build sources: when STALE,
+/// remove it (so [`ensure_binary`] takes its rebuild path) and return
+/// the ONE report line naming the binary, its mtime and the newest
+/// source. A fresh binary — or one whose mtime cannot be read — returns
+/// `None`, untouched.
+fn remove_stale_binary(binary: &Path, root: &Path) -> Result<Option<String>> {
+    let Some(binary_mtime) = std::fs::metadata(binary).ok().and_then(|m| m.modified().ok()) else {
+        return Ok(None);
+    };
+    let Some((newest_path, newest_mtime)) = newest_build_source(root) else {
+        return Ok(None);
+    };
+    if !binary_is_stale(binary_mtime, newest_mtime) {
+        return Ok(None);
+    }
+    let report = format!(
+        "[parity] {} is stale (mtime {}) — older than the newest build source {} \
+         (mtime {}); rebuilding",
+        binary.display(),
+        epoch_string(binary_mtime),
+        newest_path.display(),
+        epoch_string(newest_mtime),
+    );
+    std::fs::remove_file(binary).with_context(|| format!("remove stale {}", binary.display()))?;
+    Ok(Some(report))
+}
+
+/// A stable, human-comparable rendering of an mtime (unix epoch
+/// seconds, no locale dependency).
+fn epoch_string(time: SystemTime) -> String {
+    match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(since) => format!("{}.{:03}s since epoch", since.as_secs(), since.subsec_millis()),
+        Err(_) => "before the epoch".to_owned(),
+    }
+}
+
 fn build_binary(package: &str, bin: &str, binary: &std::path::Path) -> Result<PathBuf> {
+    // Binary freshness (lane gate1, 2026-11-29): main's
+    // `target/debug/oc-server` once sat three days stale while every
+    // merge gate since 11-26 ran the m1_* / gate0_* scenarios on it —
+    // `ensure_binary` returned it as-is (executable, therefore
+    // "usable"). A stale binary is now removed (taking ensure_binary's
+    // rebuild path) with ONE report line naming it, its mtime and the
+    // newest source; a fresh one is left untouched (the lazy build is
+    // kept — CI's archive job has no prebuilt binary at all).
+    if let Some(report) = remove_stale_binary(binary, &workspace_root())? {
+        println!("{report}");
+    }
     ensure_binary(binary, || {
         std::process::Command::new("cargo")
             .arg("build")
@@ -423,4 +538,190 @@ fn tee_to_log(pipe: impl tokio::io::AsyncRead + Send + Unpin + 'static, path: Pa
             }
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Binary freshness unit tests (lane gate1): the pure predicate, plus
+// fixture trees whose mtimes are pinned explicitly — the stale binary
+// is removed AND reported, the fresh one is left untouched.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod freshness_tests {
+    use super::{binary_is_stale, epoch_string, remove_stale_binary};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+
+    /// A fresh per-test scratch root holding a synthetic build tree:
+    /// `crates/oc-server/src/main.rs` + manifests, and (optionally) a
+    /// `binary` at the root.
+    fn scratch(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir()
+            .join(format!("parity-server-freshness-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("crates/oc-server/src")).expect("create scratch tree");
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").expect("write manifest");
+        fs::write(root.join("Cargo.lock"), "version = 4\n").expect("write lock");
+        fs::write(root.join("crates/oc-server/Cargo.toml"), "[package]\nname = \"oc-server\"\n")
+            .expect("write crate manifest");
+        fs::write(root.join("crates/oc-server/src/main.rs"), "fn main() {}\n")
+            .expect("write source");
+        root
+    }
+
+    /// Pin a file's mtime deterministically (no sleeps, no external
+    /// crates).
+    fn set_mtime(path: &Path, seconds_since_epoch: u64) {
+        let file = fs::OpenOptions::new().write(true).open(path).expect("open to set mtime");
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds_since_epoch))
+            .expect("set mtime");
+    }
+
+    fn write_binary(root: &Path) -> PathBuf {
+        let binary = root.join("binary");
+        fs::write(&binary, b"binary-under-test\n").expect("write binary");
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).expect("make executable");
+        binary
+    }
+
+    /// A fully pinned tree: source at SRC seconds, binary at BIN.
+    fn pinned(tag: &str, binary_mtime: u64, source_mtime: u64) -> (PathBuf, PathBuf) {
+        let root = scratch(tag);
+        let source = root.join("crates/oc-server/src/main.rs");
+        set_mtime(&source, source_mtime);
+        set_mtime(&root.join("Cargo.toml"), source_mtime.saturating_sub(10));
+        set_mtime(&root.join("Cargo.lock"), source_mtime.saturating_sub(10));
+        set_mtime(&root.join("crates/oc-server/Cargo.toml"), source_mtime.saturating_sub(10));
+        let binary = write_binary(&root);
+        set_mtime(&binary, binary_mtime);
+        (root, binary)
+    }
+
+    #[test]
+    fn freshness_predicate_boundaries() {
+        let binary = SystemTime::UNIX_EPOCH;
+        // The source EQUAL to the binary: fresh.
+        assert!(!binary_is_stale(binary, binary));
+        // The 2 s grace: a source up to 2 s newer is not stale.
+        let source = binary + Duration::from_secs(1);
+        assert!(!binary_is_stale(binary, source));
+        let source = binary + Duration::from_secs(2);
+        assert!(!binary_is_stale(binary, source));
+        // Past the grace: stale.
+        let source = binary + Duration::from_secs(3);
+        assert!(binary_is_stale(binary, source));
+        // An OLDER source is never stale.
+        let source = binary - Duration::from_secs(60);
+        assert!(!binary_is_stale(binary, source));
+    }
+
+    /// THE regression (main's three-days-stale oc-server): a binary
+    /// older than the newest source is removed AND the report line
+    /// names the binary, its mtime and the newest source.
+    #[test]
+    fn stale_binary_is_removed_and_reported() {
+        // The incident shape: binary mtime 2026-11-26 14:28:22 UTC, a
+        // source three days newer.
+        let (root, binary) = pinned("stale", 1_760_948_902, 1_760_948_902 + 3 * 86_400);
+        let report = remove_stale_binary(&binary, &root)
+            .expect("no error on a stale binary")
+            .expect("a stale binary yields a report");
+        assert!(!binary.exists(), "the stale binary must be removed so the build reruns");
+        assert!(report.contains("is stale"), "the report names the staleness: {report}");
+        assert!(
+            report.contains(binary.file_name().unwrap().to_string_lossy().as_ref()),
+            "the report names the binary: {report}"
+        );
+        assert!(
+            report.contains("main.rs") && report.contains("crates"),
+            "the report names the newest source: {report}"
+        );
+        assert!(
+            report.contains(&epoch_string(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1_760_948_902)
+            )),
+            "the report names the binary's mtime: {report}"
+        );
+    }
+
+    /// A binary newer than every source is untouched and unreported
+    /// (the lazy build stays lazy — this is the gate's step-2
+    /// pre-build paying off).
+    #[test]
+    fn fresh_binary_is_untouched_and_silent() {
+        let (root, binary) = pinned("fresh", 1_800_000_000, 1_800_000_000 - 60);
+        let outcome = remove_stale_binary(&binary, &root).expect("no error on a fresh binary");
+        assert!(outcome.is_none(), "a fresh binary reports nothing: {outcome:?}");
+        assert!(binary.exists(), "a fresh binary must stay in place");
+        assert!(
+            fs::metadata(&binary).expect("stat the binary").permissions().mode() & 0o111 != 0,
+            "a fresh binary keeps its exec bit"
+        );
+    }
+
+    /// The grace window: a source written moments AFTER the binary (the
+    /// touch-vs-write skew the grace exists for) is not stale.
+    #[test]
+    fn source_within_the_grace_window_is_fresh() {
+        let (root, binary) = pinned("grace", 1_800_000_000, 1_800_000_002);
+        let outcome =
+            remove_stale_binary(&binary, &root).expect("no error within the grace window");
+        assert!(outcome.is_none(), "a 2 s skew is inside the grace: {outcome:?}");
+        assert!(binary.exists());
+    }
+
+    /// A missing binary is none of this function's business — the
+    /// existing missing/never-built path (CI's archive job) handles it.
+    #[test]
+    fn missing_binary_is_silent() {
+        let root = scratch("missing");
+        let outcome = remove_stale_binary(&root.join("binary"), &root)
+            .expect("no error for a missing binary");
+        assert!(outcome.is_none());
+    }
+
+    /// The source rule: `target` / `tests` / `benches` / `examples` are
+    /// NOT build sources; `build.rs` is (it links into the binary).
+    #[test]
+    fn skipped_dirs_are_not_sources_but_build_scripts_are() {
+        let (root, binary) = pinned("skipped", 1_800_000_000, 1_800_000_000 - 60);
+        for dir in ["target", "tests", "benches", "examples"] {
+            let path = root.join("crates/oc-server").join(dir).join("later.rs");
+            fs::create_dir_all(path.parent().unwrap()).expect("mkdir skipped dir");
+            fs::write(&path, "// not a source\n").expect("write non-source");
+            set_mtime(&path, 1_800_000_000 + 60);
+        }
+        let outcome = remove_stale_binary(&binary, &root).expect("no error on skipped dirs");
+        assert!(
+            outcome.is_none(),
+            "target/tests/benches/examples files are not build sources: {outcome:?}"
+        );
+        assert!(binary.exists());
+
+        let build_script = root.join("crates/oc-server/build.rs");
+        fs::write(&build_script, "fn main() {}\n").expect("write build script");
+        set_mtime(&build_script, 1_800_000_000 + 60);
+        let report = remove_stale_binary(&binary, &root)
+            .expect("no error on a stale build script")
+            .expect("a newer build script makes the binary stale");
+        assert!(!binary.exists(), "the stale binary is removed");
+        assert!(
+            report.contains("build.rs"),
+            "the report names the build script as the newest source: {report}"
+        );
+    }
+
+    /// The workspace `Cargo.toml` and `Cargo.lock` are build sources
+    /// too.
+    #[test]
+    fn workspace_manifest_and_lock_are_sources() {
+        let (root, binary) = pinned("lockfile", 1_800_000_000, 1_800_000_000 - 60);
+        set_mtime(&root.join("Cargo.lock"), 1_800_000_000 + 60);
+        let report = remove_stale_binary(&binary, &root)
+            .expect("no error on a stale lockfile")
+            .expect("a newer Cargo.lock makes the binary stale");
+        assert!(!binary.exists());
+        assert!(report.contains("Cargo.lock"), "the report names the lockfile: {report}");
+    }
 }

@@ -106,8 +106,25 @@ retries = 2
 
 # PTY/heavyweight integration profile: serialized (one at a time) — the
 # spawn-contention flake class only appears under 4-way parallel load.
+# 2026-11-29 (controller, lane gate1): the serialized family stops
+# replaying the FIFTEEN historical realchain anchor binaries — they have
+# their own mandatory step under `--profile anchors` (the exclusions
+# below are the [profile.merge] list minus the canary: same spellings,
+# same set, same order). binary(spec_e1_canary) is deliberately NOT
+# excluded here: the merge profile excludes it because 4-way
+# concurrency starves the wall-clock stall canary (2026-11-28, the
+# ruling below), while the serialized family runs it today and keeps
+# running it — the solo timing segment and CI's canary step
+# (`cargo nextest run ... --profile pty -E 'binary(spec_e1_canary)'`)
+# both depend on this profile still selecting the binary. Nextest rule
+# (0.9.148, verified in the tag's source): a profile's default-filter
+# is INTERSECTED with every command-line filter (`-E`, `--test`, test
+# names) — `--test` only narrows what cargo builds, the selected
+# binary's tests still face this filter; to run what a profile
+# excludes, pass `--ignore-default-filter`.
 [profile.pty]
 test-threads = 1
+default-filter = 'not(binary(realchain_va17) or binary(realchain_va18) or binary(realchain_va19) or binary(realchain_va20) or binary(realchain_v21) or binary(realchain_v21b) or binary(realchain_v21c) or binary(realchain_v21d) or binary(realchain_v21e) or binary(realchain_v21f) or binary(realchain_v21g) or binary(realchain_v22a) or binary(realchain_v21h) or binary(realchain_stw11) or binary(realchain_stclk))'
 
 # 合并门 profile（2026-11-26 owner 裁定：锚族移交 CI）——
 # 三 crate 合并门不再重放成对锚族：每波修锚同 lane 只增不减，门 21m→31m 的

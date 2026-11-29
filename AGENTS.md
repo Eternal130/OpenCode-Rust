@@ -32,9 +32,12 @@ Wrap exactly one cargo command per invocation. Verification scripts (`tools/diff
 | Tier | Command | Purpose / time |
 |---|---|---|
 | Standing render gate | `tools/dev-gate.sh 'cargo nextest run -p oc-tui --locked dual_engine_matches_frozen_oracle'` | 0.1s smoke |
-| Merge gate | `T9_LANE_SHARDS=4 tools/dev-gate.sh 'cargo nextest run -p oc-tui -p oc-cli -p parity --locked --no-fail-fast'` | ~17min |
+| Merge gate | `T9_LANE_SHARDS=4 tools/dev-gate.sh 'cargo nextest run -p oc-tui -p oc-cli -p parity --locked --no-fail-fast --profile merge'` | ~17min |
 | Workspace gate | `tools/dev-gate.sh 'cargo nextest run --workspace --locked --no-fail-fast'` | required at closure |
-| PTY family | the above + `--profile pty` | serialized test-threads=1, ~28min |
+| PTY family | tools/dev-gate.sh 'cargo nextest run -p oc-tui -p oc-cli --locked --no-fail-fast --profile pty' | serialized test-threads=1, the fifteen anchors excluded (their own row below), the e1 canary stays, ~25min |
+| Historical anchors | T9_LANE_SHARDS=4 tools/dev-gate.sh 'cargo nextest run -p oc-tui --locked --test realchain_va17 --test realchain_va18 --test realchain_va19 --test realchain_va20 --test realchain_v21 --test realchain_v21b --test realchain_v21c --test realchain_v21d --test realchain_v21e --test realchain_v21f --test realchain_v21g --test realchain_v22a --test realchain_v21h --test realchain_stw11 --test realchain_stclk --profile anchors --no-fail-fast' | ~40min |
+
+Nextest rule (0.9.148): a profile's `default-filter` is intersected with every command-line filter (`-E`, `--test`, test names); `--ignore-default-filter` runs what a profile excludes.
 
 **Solo timing segment** (2026-11-28): the merge profile excludes `binary(spec_e1_canary)` — `e1_stall_canary` is a wall-clock test (the in-process TUI's real flush gaps vs a 150 ms threshold) that reads 4-way CPU contention as "natural stall-bursts". Run it on its own after the gate: `tools/dev-gate.sh 'cargo nextest run -p oc-tui --locked --test spec_e1_canary --profile pty'` (≈11 s). CI mirrors this with a solo step.
 
