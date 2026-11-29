@@ -4,9 +4,11 @@
 //! the raised-high background, title row + dismiss `x`, message,
 //! `+N more`).
 //!
-//! The queue is wall-clock driven through [`ToastQueue::advance`] (no
-//! timers): `show` starts the current toast, `advance(now_ms)` fires
-//! the expiry, `dismiss` rotates the next entry in.
+//! The queue is deadline-driven through [`ToastQueue::advance`] (no
+//! timers): `show` starts the current toast with its deadline
+//! ANCHORED at the show instant (the dispatch clock — G-603(5)),
+//! `advance(now_ms)` fires the expiry on the tick poll's clock,
+//! `dismiss` rotates the next entry in.
 
 /// `ToastOptions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,8 +81,9 @@ pub const TOAST_DEFAULT_DURATION_MS: u64 = 5000;
 pub struct ToastQueue {
     current: Option<ToastOptions>,
     queue: Vec<ToastOptions>,
-    /// Deadline of the current toast (`None` while paused); advanced
-    /// through [`ToastQueue::advance`].
+    /// Deadline of the current toast (ms; `None` while paused) —
+    /// anchored at `start` with the DISPATCH clock (G-603(5)) and
+    /// fired by `advance`'s tick-poll clock.
     deadline_ms: Option<u64>,
     remaining_ms: u64,
     paused: bool,
@@ -93,34 +96,45 @@ impl ToastQueue {
     }
 
     /// `show` — displays immediately when idle, else queues behind a
-    /// live or paused current toast.
-    pub fn show(&mut self, options: ToastOptions) {
+    /// live or paused current toast. G-603(5): the caller passes the
+    /// DISPATCH clock — the direct-start path anchors the deadline
+    /// with it (the ref's `start`: `startedAt = Date.now()`,
+    /// `setTimeout(dismiss, duration)` — ui/toast.tsx:138-142); the
+    /// queued path needs no time (its anchor lands at the rotation).
+    pub fn show(&mut self, options: ToastOptions, now_ms: u64) {
         if self.current.is_some() && (self.paused || !self.queue.is_empty()) {
             self.queue.push(options);
             return;
         }
-        self.start(options);
+        self.start(options, now_ms);
     }
 
-    fn start(&mut self, options: ToastOptions) {
+    /// `start` — arm the current toast's countdown. G-603(5): the
+    /// deadline anchors at the START instant (`now_ms` — the ref's
+    /// `startedAt = Date.now()`), NOT at the first tick: the pre-fix
+    /// port left `deadline_ms = None` here and armed it on the first
+    /// `advance`, so the toast lived up to one tick longer than its
+    /// duration.
+    fn start(&mut self, options: ToastOptions, now_ms: u64) {
         self.remaining_ms = options.duration_ms.max(1);
         self.current = Some(options);
-        // The deadline lands once the clock reaches `advance`.
-        self.deadline_ms = None;
+        self.deadline_ms = Some(now_ms + self.remaining_ms);
     }
 
     /// Fire the expiry for any elapsed current toast; returns the
-    /// dismissed options (the store turns them into redraws).
+    /// dismissed options (the store turns them into redraws). The
+    /// `now_ms` here is the TICK POLL's clock (the store clock, which
+    /// converges to real time at each tick — a real-time deadline
+    /// expires within one tick, exactly like the ref's `setTimeout`
+    /// under load).
     pub fn advance(&mut self, now_ms: u64) -> Option<ToastOptions> {
-        let Some(current) = &self.current else { return None };
+        if self.paused {
+            return None;
+        }
         match self.deadline_ms {
-            None if !self.paused => {
-                self.deadline_ms = Some(now_ms + self.remaining_ms);
-                None
-            }
             Some(deadline) if now_ms >= deadline => {
-                let expired = current.clone();
-                self.dismiss();
+                let expired = self.current.clone()?;
+                self.dismiss(now_ms);
                 Some(expired)
             }
             _ => None,
@@ -128,22 +142,26 @@ impl ToastQueue {
     }
 
     /// `dismiss` — clear the current toast, rotating the queue's next
-    /// entry in.
-    pub fn dismiss(&mut self) {
+    /// entry in. G-603(5): the rotation anchors the next entry's
+    /// deadline at the dismiss instant (the ref's `dismiss` →
+    /// `start(next.duration)` reads `Date.now()` again).
+    pub fn dismiss(&mut self, now_ms: u64) {
         self.current = None;
         self.deadline_ms = None;
         if let Some(next) = if self.queue.is_empty() { None } else { Some(self.queue.remove(0)) } {
-            self.start(next);
+            self.start(next, now_ms);
             return;
         }
         self.paused = false;
     }
 
     /// `activate` — dismiss + run the action (the caller runs it).
+    /// G-603(5): the activation's rotation anchors with the dispatch
+    /// clock the caller passes.
     #[must_use]
-    pub fn activate(&mut self) -> Option<String> {
+    pub fn activate(&mut self, now_ms: u64) -> Option<String> {
         let action = self.current.as_ref().and_then(|toast| toast.action_label.clone());
-        self.dismiss();
+        self.dismiss(now_ms);
         action
     }
 
@@ -405,19 +423,18 @@ mod tests {
     #[test]
     fn queue_stacks_behind_a_paused_or_busy_toast() {
         let mut queue = ToastQueue::new();
-        queue.show(notice());
+        queue.show(notice(), 0);
         assert!(queue.current().is_some());
         assert_eq!(queue.pending(), 0);
         // While live and unpaused, a new show replaces the surface
         // (`show` only queues behind a paused or already-queued toast).
-        queue.show(ToastOptions::info("replacement"));
+        queue.show(ToastOptions::info("replacement"), 100);
         assert_eq!(queue.pending(), 0);
         assert_eq!(queue.current().unwrap().message, "replacement");
         // Paused: further shows stack.
-        queue.advance(0);
         queue.pause(10);
-        queue.show(ToastOptions::info("queued"));
-        queue.show(ToastOptions::info("second"));
+        queue.show(ToastOptions::info("queued"), 20);
+        queue.show(ToastOptions::info("second"), 30);
         assert_eq!(queue.pending(), 2, "a paused toast keeps the queue");
         // Advance far past the duration: paused toasts never expire.
         assert!(queue.advance(1_000_000).is_none());
@@ -425,21 +442,24 @@ mod tests {
         let expired = queue.advance(2_000_000).expect("expired");
         assert_eq!(expired.message, "replacement");
         assert_eq!(queue.pending(), 1, "the next rotated in");
-        // The queued toast takes its full turn once resumed.
+        // The queued toast takes its full 5 s turn, anchored at the
+        // ROTATION instant (G-603(5): the ref's `dismiss` →
+        // `start(next.duration)` reads the clock again — the deadline
+        // is 2_000_000 + 5_000, never re-armed at a later tick).
         assert_eq!(queue.current().unwrap().message, "queued");
-        let _ = queue.advance(3_000_000); // arms the deadline
-        let expired = queue.advance(3_005_000).expect("expired");
+        assert!(queue.advance(2_004_999).is_none(), "inside the rotated toast's 5 s");
+        let expired = queue.advance(2_005_000).expect("expired");
         assert_eq!(expired.message, "queued");
         assert_eq!(queue.current().unwrap().message, "second");
-        queue.dismiss();
+        queue.dismiss(2_005_000);
         assert!(queue.current().is_none(), "the queue drained");
     }
 
     #[test]
     fn pause_freezes_and_resume_restarts_the_countdown() {
         let mut queue = ToastQueue::new();
-        queue.show(ToastOptions { duration_ms: 1000, ..ToastOptions::info("m") });
-        queue.advance(0); // deadline = 1000
+        // G-603(5): the deadline anchors at SHOW (0 + 1_000).
+        queue.show(ToastOptions { duration_ms: 1000, ..ToastOptions::info("m") }, 0);
         queue.pause(400); // 600 remaining
         assert!(queue.is_paused());
         assert!(queue.advance(5000).is_none(), "paused toasts never expire");
@@ -451,8 +471,9 @@ mod tests {
     #[test]
     fn activate_returns_the_action_and_dismisses() {
         let mut queue = ToastQueue::new();
-        queue.show(ToastOptions { action_label: Some("Open".into()), ..ToastOptions::info("m") });
-        assert_eq!(queue.activate().as_deref(), Some("Open"));
+        queue
+            .show(ToastOptions { action_label: Some("Open".into()), ..ToastOptions::info("m") }, 0);
+        assert_eq!(queue.activate(0).as_deref(), Some("Open"));
         assert!(queue.current().is_none());
     }
 

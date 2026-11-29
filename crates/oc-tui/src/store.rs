@@ -2286,6 +2286,18 @@ pub struct Store {
     /// reset), while ticks read the live state.
     wheel_accel: std::cell::RefCell<crate::scroll_accel::ScrollAcceleration>,
     wheel_config_key: std::cell::RefCell<String>,
+    /// G-602/G-603 — the DISPATCH-TIME clock's single shared injectable
+    /// pin (the G-596 pattern, hoisted to the store so every
+    /// dispatch-time read shares it): `None` on the live path (the
+    /// real system clock), `Some(ms)` in the unit tests, which pin the
+    /// instants a dispatch samples. The ref reads `Date.now()` at
+    /// dispatch (`ScrollBox.ts:549-550`, `timed-leader.ts:38-42`,
+    /// `toast.tsx:138-142`); the port's store clock only moves on the
+    /// run loop's tick block (`advance_clock`, >= 100 ms cadence), so
+    /// a dispatch-time decision must NOT sample it (the tick-quantized
+    /// reads under/over-count an interval by up to one tick — the
+    /// G-602 inert wheel acceleration, the G-603 boundary jitter).
+    dispatch_clock_override: std::cell::Cell<Option<u64>>,
     /// The permission body's pointer targets (auditA #4) at
     /// ABSOLUTE screen cells — recorded by the render (`App::frame`,
     /// the body's mount), cleared when the ask resolves.
@@ -4518,6 +4530,16 @@ struct StoreSignals {
     project_list: Signal<ListState<crate::components::dialog_open::ProjectRow>>,
 }
 
+/// The real system clock in epoch ms — the DISPATCH-TIME domain's
+/// live reading ([`Store::dispatch_now_ms`], G-602/G-603: the ref's
+/// `Date.now()` at dispatch). Moved here from app.rs when the pin
+/// hoisted to the store (one definition, both modules read it).
+pub(crate) fn system_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0))
+}
+
 impl Store {
     /// The coalesced-redraw effect: every root signal read once, one
     /// request per pump (`(clock, counter, effect)`).
@@ -4818,6 +4840,7 @@ impl Store {
                 crate::scroll_accel::ScrollAcceleration::from_config(false, None),
             ),
             wheel_config_key: std::cell::RefCell::new(String::new()),
+            dispatch_clock_override: std::cell::Cell::new(None),
             permission_pointer_hits: std::cell::RefCell::new(None),
             dialog_button_hits: std::cell::RefCell::new(Vec::new()),
             lane_dialogs: std::cell::RefCell::new(DialogsLaneState::default()),
@@ -5524,16 +5547,31 @@ impl Store {
     // -- toasts ------------------------------------------------------------------
 
     /// Show a toast (immediately when idle, queued behind a live one).
+    /// G-603(5) — the TTL anchors at SHOW with the dispatch clock
+    /// (the ref's `start`: `startedAt = Date.now(); setTimeout
+    /// (dismiss, duration)` — ui/toast.tsx:138-142), never at the
+    /// first tick: the pre-fix port armed `deadline = tick_now +
+    /// remaining` on the first `toast_advance`, so a toast lived up
+    /// to one tick longer than its duration.
     pub fn toast_show(&self, options: ToastOptions) {
-        self.toasts.update(|queue| queue.show(options));
+        let now_ms = self.dispatch_now_ms();
+        self.toasts.update(|queue| queue.show(options, now_ms));
     }
 
-    /// Dismiss the current toast (rotating the next in).
+    /// Dismiss the current toast (rotating the next in). G-603(5) —
+    /// the rotation anchors the next entry's deadline at the dismiss
+    /// instant with the dispatch clock (the ref's `dismiss` →
+    /// `start(next.duration)` reads `Date.now()` again).
     pub fn toast_dismiss(&self) {
-        self.toasts.update(super::components::toast::ToastQueue::dismiss);
+        let now_ms = self.dispatch_now_ms();
+        self.toasts.update(|queue| queue.dismiss(now_ms));
     }
 
-    /// Pause/resume the current toast's countdown (`now_ms` = clock).
+    /// Pause/resume the current toast's countdown (`now_ms` = the
+    /// caller's DISPATCH clock — the ref's `pause`/`resume` read
+    /// `Date.now()`, ui/toast.tsx:171-174; G-603(4): the pre-fix
+    /// callers passed the tick clock, so `remaining` was off by up to
+    /// one tick).
     pub fn toast_set_paused(&self, paused: bool, now_ms: u64) {
         self.toasts.update(|queue| {
             if paused {
@@ -5545,7 +5583,10 @@ impl Store {
     }
 
     /// Fire the current toast's expiry when its duration elapsed (the
-    /// render loop's clock tick).
+    /// render loop's clock tick — the TICK-driven poll, which keeps
+    /// the store clock: it converges to real time at each tick, so a
+    /// real-time deadline expires within one tick, exactly like the
+    /// ref's `setTimeout` under load).
     pub fn toast_advance(&self, now_ms: u64) {
         self.toasts.update(|queue| {
             queue.advance(now_ms);
@@ -5556,7 +5597,8 @@ impl Store {
     /// hand the action's dispatch target back to the caller (the
     /// pump runs it through the palette dispatcher; `None` = no
     /// action, the dismiss stands). G-475: the sessionID arm's
-    /// `Open` action activates as a session navigation.
+    /// `Open` action activates as a session navigation. G-603(5) —
+    /// the activation's rotation anchors with the dispatch clock.
     #[must_use]
     pub fn toast_activate(&self) -> Option<crate::components::toast::ToastActivation> {
         let activation = self.toasts.get().current().and_then(|toast| {
@@ -5566,7 +5608,8 @@ impl Store {
                 toast.action_command.clone().map(crate::components::toast::ToastActivation::Command)
             }
         });
-        self.toasts.update(super::components::toast::ToastQueue::dismiss);
+        let now_ms = self.dispatch_now_ms();
+        self.toasts.update(|queue| queue.dismiss(now_ms));
         activation
     }
 
@@ -7728,6 +7771,30 @@ impl Store {
     #[must_use]
     pub fn clock(&self) -> u64 {
         self.clock.get()
+    }
+
+    /// G-602/G-603 — the DISPATCH-TIME clock (the G-596 pattern): the
+    /// reading a DISPATCH samples (a wheel event, a keypress, a mouse
+    /// press, a toast shown at dispatch) — the real system clock, or
+    /// the unit tests' pin when [`Store::set_dispatch_clock_override`]
+    /// armed one. NEVER the tick-sampled [`Store::clock`]: the run
+    /// loop advances that only at ticks (>= 100 ms cadence), so a
+    /// dispatch-time read would lag real time by 0..one tick and an
+    /// interval bounded by two such reads jitters by the same amount
+    /// (the ref reads `Date.now()` at dispatch — `ScrollBox.ts:
+    /// 549-550`, `timed-leader.ts:38-42`, `toast.tsx:138-142`).
+    /// Tick-driven POLLS keep the store clock (it converges to real
+    /// time at each tick — a real-time deadline expires within one
+    /// tick, exactly like the ref's `setTimeout` under load).
+    #[must_use]
+    pub fn dispatch_now_ms(&self) -> u64 {
+        self.dispatch_clock_override.get().unwrap_or_else(system_now_ms)
+    }
+
+    /// The dispatch-time pin's setter (the unit tests' injection seam;
+    /// `None` restores the live system-clock path).
+    pub fn set_dispatch_clock_override(&self, now_ms: Option<u64>) {
+        self.dispatch_clock_override.set(now_ms);
     }
 
     /// The epoch "now" for epoch-facing render surfaces (relative-time
@@ -18551,6 +18618,11 @@ mod tests {
     #[test]
     fn toast_events_show_and_expire_through_the_clock() {
         let store = Store::new(Runtime::new());
+        // G-603(5): the TTL now anchors at SHOW with the dispatch
+        // clock — pin it to 0 so the manual advance arithmetic below
+        // (the tick poll's clock) keeps driving the expiry exactly as
+        // before (deadline 0 + 60 000).
+        store.set_dispatch_clock_override(Some(0));
         store.ingest_all([Ingest::Event(BusEvent::new(
             "tui.toast.show",
             serde_json::json!({
@@ -18590,11 +18662,14 @@ mod tests {
             "rotated in"
         );
         // The rotated toast runs its own (default 5 s) countdown,
-        // armed on the next tick after the rotation.
+        // ANCHORED at the rotation instant (G-603(5): the ref's
+        // `dismiss` → `start(next.duration)` reads the clock again —
+        // the deadline is the rotation tick 1_059_990 + 5_000, never
+        // re-armed at a later tick).
         store.toast_advance(1_059_991);
-        store.toast_advance(1_064_990);
+        store.toast_advance(1_064_989);
         assert!(store.toasts().current().is_some(), "inside the 5 s default duration");
-        store.toast_advance(1_064_991);
+        store.toast_advance(1_064_990);
         assert!(store.toasts().current().is_none(), "expired and the queue drained");
     }
 

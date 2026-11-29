@@ -4032,11 +4032,16 @@ impl CommandDispatcher for StoreDispatcher {
             // Wave A: the 2-press escape interrupt
             // (prompt/index.tsx:500-529) — the sink POSTs
             // `session.interrupt { resume: true }`.
+            // G-603(2) — the arm's window samples the DISPATCH clock
+            // (the ref arms a real `setTimeout(() => setStore
+            // ("interrupt", 0), 5000)`, prompt/index.tsx:515-519):
+            // the pre-fix `store.clock()` read was tick-sampled, so
+            // the 5 s window jittered by up to one tick.
             "session.interrupt" => {
                 let Route::Session { session_id, .. } = store.route() else {
                     return Dispatch::Handled;
                 };
-                match store.interrupt_pressed(&session_id, store.clock()) {
+                match store.interrupt_pressed(&session_id, store.dispatch_now_ms()) {
                     crate::store::InterruptStep::Ignored => Dispatch::Unknown,
                     crate::store::InterruptStep::Armed | crate::store::InterruptStep::Fired => {
                         Dispatch::Handled
