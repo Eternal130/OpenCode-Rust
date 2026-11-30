@@ -458,6 +458,48 @@ mod tests {
         assert!(kv.get(CACHE_KEY).await.is_none(), "bad body never cached");
     }
 
+    /// A manifest body for [`spawn_slow_manifest_server`]: valid enough
+    /// that `refresh_wellknown_documents` processes it (errors would be
+    /// swallowed anyway — the response TIMING is what the harness needs).
+    fn tiny_manifest() -> String {
+        serde_json::json!({
+            "auth": { "command": ["echo", "key"], "env": "TINY_MANIFEST_TOKEN" }
+        })
+        .to_string()
+    }
+
+    /// A manifest server that parks every response behind a fixed delay:
+    /// boot's `refresh_wellknown_documents` await (engine/mod.rs:799)
+    /// stalls for the delay — the window the G-801 catch-up harness pins
+    /// (the boot-spawned refresh loop publishes while boot is parked,
+    /// before the engine's `models-dev.refreshed` subscription exists).
+    async fn spawn_slow_manifest_server(
+        body: String,
+        delay: std::time::Duration,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    let _ = socket.read(&mut buffer).await;
+                    tokio::time::sleep(delay).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
     /// A tiny HTTP server speaking enough HTTP/1.1 for the reqwest source.
     async fn spawn_api_server(body: String) -> (String, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -533,21 +575,32 @@ mod tests {
         assert_eq!(service.get().provider_count(), 0);
     }
 
+    /// G-802 (re-anchored on what survives): the boot-spawned loop's first
+    /// pass races boot itself — `models-dev.refreshed` may publish before
+    /// any subscriber exists (the event is ephemeral, bus/registry.rs:423),
+    /// so an event assertion here fails whenever the boot-time refresh is
+    /// fast (CI run 46315510901: TRY 1 FAIL, `timeout waiting for
+    /// models-dev.refreshed`). Assert on the invariant instead: after the
+    /// first pass the resolver's catalog equals the fetched one (G-801's
+    /// catch-up — the event arm when the publish follows the subscription,
+    /// the boot re-read when it does not). The event assertion lives where
+    /// the subscription provably precedes the publish:
+    /// [`provider_refresh_manual_refresh_delivers_event`].
     #[tokio::test]
     async fn provider_refresh_engine_boot_loop_updates_and_publishes() {
         // The v2 trigger (models-dev.ts:431-433): the boot-spawned loop
         // refreshes immediately — the live service catalog updates and
         // `models-dev.refreshed` publishes — while the engine's boot
-        // snapshot (resolver plumbing) keeps serving until re-boot.
+        // snapshot (resolver plumbing) is caught up by the propagation
+        // above.
         let (url, server) = spawn_api_server(tiny_catalog()).await;
-        let dir = tempfile::TempDir::new().expect("tempdir");
+        let dir = tempfile::tempdir_in("/tmp/opencode").expect("sandbox home");
         let engine = crate::engine::Engine::boot(crate::engine::EngineOptions {
             catalog_fetch: true,
             catalog_url: Some(url),
             ..crate::engine::EngineOptions::new(dir.path().join("data"), dir.path().join("home"))
         })
         .await;
-        let mut subscription = engine.bus.subscribe();
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
@@ -560,15 +613,169 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+        // G-801's invariant: after the first pass the resolver's catalog
+        // equals the fetched one — `tiny/tiny-1` is unknown to the boot
+        // snapshot, so it binds only when the fetched catalog reached the
+        // resolver.
+        let session = crate::database::schema::SessionRow::new(
+            "ses_boot_loop",
+            "global",
+            "/tmp/opencode",
+            "boot loop",
+            "test",
+        )
+        .expect("session row");
+        let reference = oc_schema::model::Ref {
+            provider_id: oc_schema::id::ProviderId::parse("tiny".to_owned()),
+            id: oc_schema::id::ModelId::parse("tiny-1".to_owned()),
+            variant: None,
+        };
+        let services = engine
+            .location(crate::location::LocationRef::new(dir.path().to_owned(), None))
+            .await
+            .expect("location services");
+        let bound = loop {
+            match services.resolver.resolve_selected(&session, &reference) {
+                Ok(bound) => break bound,
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                Err(error) => panic!("resolver never caught up to the fetched catalog: {error}"),
+            }
+        };
+        assert_eq!(bound.model.provider.as_str(), "tiny");
+        assert_eq!(
+            bound.model.route.endpoint.base_url.as_deref(),
+            Some("https://api.tiny.test/v1"),
+            "the FETCHED catalog binds (not the boot snapshot's provider set)"
+        );
+        server.abort();
+    }
+
+    /// G-801 prove-first (ref plugin/models-dev.ts:69-73): a refresh that
+    /// lands between the boot snapshot (engine/mod.rs:519) and the
+    /// engine's `models-dev.refreshed` subscription (engine/mod.rs:833)
+    /// published the event to nobody — the event is ephemeral
+    /// (bus/registry.rs:423, bus.rs:1111-1117) and a later loop pass
+    /// neither fetches inside the TTL nor publishes an unchanged digest
+    /// (refresh.rs:230-242), so the resolver stays on the boot snapshot
+    /// for the life of the process. The construction pins the lost-event
+    /// window deterministically: a pre-seeded wellknown source parks
+    /// boot's tail (`refresh_wellknown_documents`, engine/mod.rs:799)
+    /// behind a slow manifest server while the boot-spawned refresh
+    /// loop's first pass fetches, swaps the served catalog and publishes
+    /// before any subscriber exists.
+    #[tokio::test]
+    async fn provider_refresh_engine_catches_up_lost_boot_event() {
+        let (url, server) = spawn_api_server(tiny_catalog()).await;
+        let (slow_url, slow_server) =
+            spawn_slow_manifest_server(tiny_manifest(), std::time::Duration::from_millis(1500))
+                .await;
+        let dir = tempfile::tempdir_in("/tmp/opencode").expect("sandbox home");
+        let data = dir.path().join("data");
+        let home = dir.path().join("home");
+        // Park boot's tail behind the slow manifest: the wellknown
+        // sources row is read AFTER the refresh loop is spawned
+        // (engine/mod.rs:520-539) and BEFORE the subscription exists
+        // (engine/mod.rs:833-846) — the first pass's publish lands inside
+        // that window, with no subscriber to receive it.
+        std::fs::create_dir_all(&data).expect("data root");
+        let db = crate::database::Database::open_location(
+            crate::database::engine_location(&data),
+            crate::database::MigrationOptions { global_data: Some(data.clone()) },
+        )
+        .await
+        .expect("pre-open the engine database");
+        db.transaction(move |tx| {
+            tx.kv_set(
+                crate::integration::wellknown_config::WELLKNOWN_SOURCES_KEY,
+                &serde_json::Value::Array(vec![serde_json::Value::String(slow_url.clone())]),
+            )
+        })
+        .await
+        .expect("seed wellknown sources");
+        drop(db);
+
+        let engine = crate::engine::Engine::boot(crate::engine::EngineOptions {
+            catalog_fetch: true,
+            catalog_url: Some(url),
+            ..crate::engine::EngineOptions::new(data, home)
+        })
+        .await;
+
+        // The first pass landed while boot was parked: the service serves
+        // the fetched catalog (this does not depend on the fix — the
+        // service swap is the loop's own doing).
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while engine.catalog_service.get().provider_count() != 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "refresh loop never applied the fetched catalog"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        // The catch-up itself: `tiny/tiny-1` is unknown to the boot
+        // snapshot, so it binds only when the fetched catalog reached the
+        // resolver. No retry loop — the assertion IS the race verdict: a
+        // lost first event leaves the resolver on the boot snapshot for
+        // the life of the process (G-801).
+        let session = crate::database::schema::SessionRow::new(
+            "ses_catchup",
+            "global",
+            "/tmp/opencode",
+            "catch-up",
+            "test",
+        )
+        .expect("session row");
+        let reference = oc_schema::model::Ref {
+            provider_id: oc_schema::id::ProviderId::parse("tiny".to_owned()),
+            id: oc_schema::id::ModelId::parse("tiny-1".to_owned()),
+            variant: None,
+        };
+        let services = engine
+            .location(crate::location::LocationRef::new(dir.path().to_owned(), None))
+            .await
+            .expect("location services");
+        let bound = services
+            .resolver
+            .resolve_selected(&session, &reference)
+            .expect("the lost boot refresh never reached the resolver (G-801)");
+        assert_eq!(bound.model.provider.as_str(), "tiny");
+        assert_eq!(
+            bound.model.route.endpoint.base_url.as_deref(),
+            Some("https://api.tiny.test/v1"),
+            "the FETCHED catalog binds (not the boot snapshot's provider set)"
+        );
+        server.abort();
+        slow_server.abort();
+    }
+
+    /// G-802's event assertion pinned where the subscription provably
+    /// precedes the publish (the FIX SPEC's manual-refresh variant): no
+    /// boot loop (`catalog_fetch: false`), the test subscribes, then one
+    /// manual `refresh(true)` must deliver the `models-dev.refreshed`
+    /// frame. On the unfixed tree this is green — the publish is
+    /// scheduled by the test itself, after the subscription exists.
+    #[tokio::test]
+    async fn provider_refresh_manual_refresh_delivers_event() {
+        let (url, server) = spawn_api_server(tiny_catalog()).await;
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let engine = crate::engine::Engine::boot(crate::engine::EngineOptions {
+            catalog_fetch: false,
+            catalog_url: Some(url),
+            ..crate::engine::EngineOptions::new(dir.path().join("data"), dir.path().join("home"))
+        })
+        .await;
+        let mut subscription =
+            engine.bus.subscribe_types(&[crate::bus::registry::MODELS_DEV_REFRESHED]);
+        engine.catalog_service.refresh(true).await.expect("manual refresh");
         let frame = {
             use futures::StreamExt;
-            tokio::time::timeout(
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
-                subscription.next(),
-            )
-            .await
-            .expect("timeout waiting for models-dev.refreshed")
-            .expect("event")
+            tokio::time::timeout(std::time::Duration::from_secs(5), subscription.next())
+                .await
+                .expect("timeout waiting for models-dev.refreshed")
+                .expect("event")
         };
         assert_eq!(frame.type_, "models-dev.refreshed");
         assert_eq!(frame.data, serde_json::json!({}));
