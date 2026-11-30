@@ -1508,6 +1508,26 @@ pub fn service_start_with_env(sandbox: &Sandbox, extra_env: &[(String, String)])
     // Defensive pre-clean: a previous run's daemon on this sandbox's
     // fixed port would wedge `ensure` (its own graceful stop path).
     service_stop(sandbox);
+    // A sandbox that boots a daemon carries its OWN service port by
+    // construction. The rigs get theirs from `write_config_ext`
+    // (service.json — the bind-probed, root-pinned `service_port`); a
+    // caller that skipped the config step (G-773's unit leg) would boot
+    // on the channel's FIXED default port instead — and that leg rides
+    // every realchain binary, so concurrent copies collided on one port
+    // (CI runs 46386498383 and 46392493674: `Managed service port 52568
+    // … is already in use by another process`, 20 s a try, then a daemon
+    // outlived its test). Write the pin when the config step did not run;
+    // callers that wrote their own config keep it.
+    let service_config = sandbox.root.join("xdg-config/opencode-rust/service.json");
+    if !service_config.is_file() {
+        std::fs::create_dir_all(service_config.parent().unwrap()).expect("service config dir");
+        std::fs::write(
+            &service_config,
+            serde_json::to_string_pretty(&serde_json::json!({ "port": sandbox.service_port }))
+                .unwrap(),
+        )
+        .unwrap_or_else(|e| panic!("write service config: {e}"));
+    }
     // G-773: the guarded constructor — the daemon boot is a
     // production-binary spawn.
     let mut command = production_command(sandbox);
