@@ -139,8 +139,8 @@
         ]
       },
       "classification": "pending-fix",
-      "justification": "PENDING-FIX (controller 2026-11-29; re-classified from framework-diff): DIVERGENCES G-604 + Open-gaps item 2. This state is the dialog-open STEADY state (the prompt stays up for the whole tool run), not a capture phase: the ref seats its permission block in the composer slot with the transcript's left border - 'Permission required', a blank, '$ cargo test', two blanks, the options row (8 rows, frame .test-logs/t9-pair-w13-po-dialog-ref-1795893528.txt) - while the port paints a borderless 13-row footer dock with a '# Shell command' title row the ref omits for shell asks, the resource-fallback line '- cargo test' and an unconditional scrollbar track (t9-pair-w13-po-dialog-rust-1795893528.txt). The 2026-11-21 justification ('a portal-capture artifact with no settled-state behavior face') was wrong about the face being transient and is withdrawn. The entry matches the divergent rows that carry the block's tokens; it must DISAPPEAR when lane vperm lands (the state turns EXACT), then it is retired. NOTE the shape is over-broad by construction (any row carrying these tokens on either side): a blanked rust transcript would also match here - the G-598 tripwires are the rust-needle SURVEY rows of the w13 states, not this entry.",
-      "g_ref": "W13 report task 3",
+      "justification": "PENDING-FIX (controller 2026-11-29; re-classified from framework-diff): DIVERGENCES G-604 + Open-gaps item 2. This state is the dialog-open STEADY state (the prompt stays up for the whole tool run), not a capture phase: the ref seats its permission block in the composer slot with the transcript's left border - 'Permission required', a blank, '$ cargo test', two blanks, the options row (8 rows, frame .test-logs/t9-pair-w13-po-dialog-ref-1795893528.txt) - while the port paints a borderless 13-row footer dock with a '# Shell command' title row the ref omits for shell asks, the resource-fallback line '- cargo test' and an unconditional scrollbar track (t9-pair-w13-po-dialog-rust-1795893528.txt). The 2026-11-21 justification ('a portal-capture artifact with no settled-state behavior face') was wrong about the face being transient and is withdrawn. The entry matches the divergent rows that carry the block's tokens; it must DISAPPEAR when lane vperm lands (the state turns EXACT), then it is retired. NOTE the shape is over-broad by construction (any row carrying these tokens on either side): a blanked rust transcript would also match here - the G-598 tripwires are the rust-needle SURVEY rows of the w13 states, not this entry. RE-POINTED 2026-11-30 (controller, batch VII): the ask-1 dialog's steady-state structure is G-604's face; 8 rows locally.",
+      "g_ref": "G-604",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-21",
       "last_observed": "2026-11-18"
@@ -278,8 +278,8 @@
         ]
       },
       "classification": "pending-fix",
-      "justification": "PENDING-FIX (controller 2026-11-29; resolved from needs-controller): DIVERGENCES G-604 + Open-gaps item 2. The block character is the port's permission-body scrollbar track, painted UNCONDITIONALLY (footer/permission.rs:89-92) where the ref's scrollbox shows a track only when the body overflows; the vertical-bar rows are the ref's composer-slot seating against the port's independent footer dock. Retired when lane vperm lands.",
-      "g_ref": "needs-ledger",
+      "justification": "PENDING-FIX (controller 2026-11-29; resolved from needs-controller): DIVERGENCES G-604 + Open-gaps item 2. The block character is the port's permission-body scrollbar track, painted UNCONDITIONALLY (footer/permission.rs:89-92) where the ref's scrollbox shows a track only when the body overflows; the vertical-bar rows are the ref's composer-slot seating against the port's independent footer dock. Retired when lane vperm lands. RE-POINTED 2026-11-30 (controller, batch VII): the ask dialog under the wordmark is G-604's face; 12 rows locally (re-read on 0258ba18).",
+      "g_ref": "G-604",
       "adjudicated_by": "va4 normalizer fix triage",
       "adjudicated_at": "2026-11-23",
       "last_observed": "2026-11-23"
@@ -333,54 +333,6 @@
       "adjudicated_at": "2026-11-24"
     },
     {
-      "id": "v17-v17a-palette-end",
-      "scenario_pattern": "v17a",
-      "state_pattern": "palette-end",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:Nemotron|/…/open|__FREELIST__|● claude-opus-4-7|View all integrations)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24, re-verified 2026-11-26 at c9411950): live-ref paired export — the MiMo/Nemotron free rows now MATCH on both ends (the port renders the free-tier section); the residual diff is models.dev catalog-generation drift: the live tree (10044 models / 537 free) gained free-tier rows absent from the port's Nov-18 W14 snapshot (8390/647) — the ref-only __FREELIST__ row and the row-offset tail. Root tracked as G-516 (snapshot re-sync, wave va21b); the freelist-mask normalizer keeps the shape stable across future drift. Frame evidence: .test-logs/diff-reports/v17a-palette-*.txt Offset-tail note (2026-11-26): the drifted insertion shifts the claude/integrations rows by one — lines 26-28 are pure row-offset artifacts (both ends carry identical '● claude-opus-4-7'/'View all integrations' content at shifted positions), same G-516 root; exact-string tail tokens so a genuine label regression stays red.",
-      "g_ref": "va17 live-ref verification wave",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-24"
-    },
-    {
-      "id": "v17-v17a-palette-home",
-      "scenario_pattern": "v17a",
-      "state_pattern": "palette-home",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:Nemotron|/…/open|__FREELIST__|● claude-opus-4-7|View all integrations)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24, re-verified 2026-11-26 at c9411950): live-ref paired export — the MiMo/Nemotron free rows now MATCH on both ends (the port renders the free-tier section); the residual diff is models.dev catalog-generation drift: the live tree (10044 models / 537 free) gained free-tier rows absent from the port's Nov-18 W14 snapshot (8390/647) — the ref-only __FREELIST__ row and the row-offset tail. Root tracked as G-516 (snapshot re-sync, wave va21b); the freelist-mask normalizer keeps the shape stable across future drift. Frame evidence: .test-logs/diff-reports/v17a-palette-*.txt Offset-tail note (2026-11-26): the drifted insertion shifts the claude/integrations rows by one — lines 26-28 are pure row-offset artifacts (both ends carry identical '● claude-opus-4-7'/'View all integrations' content at shifted positions), same G-516 root; exact-string tail tokens so a genuine label regression stays red.",
-      "g_ref": "va17 live-ref verification wave",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-24"
-    },
-    {
-      "id": "v17-v17a-palette-tab",
-      "scenario_pattern": "v17a",
-      "state_pattern": "palette-tab",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:Nemotron|/…/open|__FREELIST__|● claude-opus-4-7|View all integrations)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24, re-verified 2026-11-26 at c9411950): live-ref paired export — the MiMo/Nemotron free rows now MATCH on both ends (the port renders the free-tier section); the residual diff is models.dev catalog-generation drift: the live tree (10044 models / 537 free) gained free-tier rows absent from the port's Nov-18 W14 snapshot (8390/647) — the ref-only __FREELIST__ row and the row-offset tail. Root tracked as G-516 (snapshot re-sync, wave va21b); the freelist-mask normalizer keeps the shape stable across future drift. Frame evidence: .test-logs/diff-reports/v17a-palette-*.txt Offset-tail note (2026-11-26): the drifted insertion shifts the claude/integrations rows by one — lines 26-28 are pure row-offset artifacts (both ends carry identical '● claude-opus-4-7'/'View all integrations' content at shifted positions), same G-516 root; exact-string tail tokens so a genuine label regression stays red.",
-      "g_ref": "va17 live-ref verification wave",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-24"
-    },
-    {
       "id": "v17-v17a-palette-tabenter",
       "scenario_pattern": "v17a",
       "state_pattern": "palette-tabenter",
@@ -391,8 +343,8 @@
         ]
       },
       "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller, updated 2026-11-25): post-va18 residual = 3 lines, integrations dialog content faces (cwd abbreviation + account row set/order — G-492, fix va19); Enter-action semantics aligned (G-484 closed).",
-      "g_ref": "va17 live-ref verification wave",
+      "justification": "ADJUDICATED (controller, updated 2026-11-25): post-va18 residual = 3 lines, integrations dialog content faces (cwd abbreviation + account row set/order — G-492, fix va19); Enter-action semantics aligned (G-484 closed). RE-POINTED 2026-11-30 (controller, batch VII, re-read on the final tree 0258ba18): line 17 (`OpenCode Console` against `OpenCode`) is G-497's row in every real-runner run, zero rows locally; line 24 (the footer-location row, G-766's) went to zero rows with rig1's merge `dd2dc228`. It cannot retire while the runner sets carry line 17.",
+      "g_ref": "G-497 (line 17)",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-24"
     },
@@ -403,123 +355,11 @@
       "shape": {
         "kind": "regex",
         "any_contains": [
-          "(?:Rename|Sandbox|enter|delete)"
+          "Sessions for project|Rename session|Search|Today|Sandbox Replay Session|enter submit|delete ctrl\\+d"
         ]
       },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17b-sessions-ctrlr.txt",
-      "g_ref": "va17 live-ref verification wave",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-24"
-    },
-    {
-      "id": "v17-v17b-sessions-tab",
-      "scenario_pattern": "v17b",
-      "state_pattern": "sessions-tab",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:Sessions)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17b-sessions-tab.txt",
-      "g_ref": "va17 live-ref verification wave",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-24"
-    },
-    {
-      "id": "v17-v17b-sessions-tabenter",
-      "scenario_pattern": "v17b",
-      "state_pattern": "sessions-tabenter",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:Sessions|Search|Today|Press|delete)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller, updated 2026-11-25): post-va18 residual = 1 line, the muted ' for project' title suffix (G-491, fix va19); the Enter-submit family itself is fixed (G-484 closed).",
-      "g_ref": "va17 live-ref verification wave",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-24"
-    },
-    {
-      "id": "v17-v17b-sessions",
-      "scenario_pattern": "v17b",
-      "state_pattern": "sessions",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:Sessions)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17b-sessions.txt",
-      "g_ref": "va17 live-ref verification wave",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-24"
-    },
-    {
-      "id": "v17-v17b-tabmenu",
-      "scenario_pattern": "v17b",
-      "state_pattern": "tabmenu",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:session|Rename|Copy|Close)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17b-tabmenu.txt",
-      "g_ref": "va17 live-ref verification wave",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-24"
-    },
-    {
-      "id": "v17-v17c-export-enter",
-      "scenario_pattern": "v17c",
-      "state_pattern": "export-enter",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:Export|Sanitize|JSON|Copy|Include)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17c-export-enter.txt",
-      "g_ref": "va17 live-ref verification wave",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-24"
-    },
-    {
-      "id": "v17-v17c-export-open",
-      "scenario_pattern": "v17c",
-      "state_pattern": "export-open",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:Export|Include|JSON|Copy)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17c-export-open.txt",
-      "g_ref": "va17 live-ref verification wave",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-24"
-    },
-    {
-      "id": "v17-v17c-export-tab",
-      "scenario_pattern": "v17c",
-      "state_pattern": "export-tab",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:Export|Include|JSON|Copy)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17c-export-tab.txt",
+      "classification": "framework-diff",
+      "justification": "ADJUDICATED (controller 2026-11-30, batch VII): capture phase, not content — CI run 46333666162 exported the ref end still on the sessions list (its header, the search line, the day header, a session row, the footer hints) while the port end already showed the rename dialog (the title, the session row, the submit hint; two rows carry an empty port line): the five rows L11 (ref `Sessions for project …` / rust `Rename session …`), L13 (ref `Search` / rust `Sandbox Replay Session`), L15 (ref `Today` / rust `enter submit`), L16 (ref `● Sandbox Replay Session` / rust empty) and L18 (ref `delete ctrl+d  rename ctrl+r …` / rust empty) — the rig exports after a failed ref needle and has no port needle (crates/oc-tui/tests/realchain_va17.rs:402-410 — G-820); the same state is EXACT in runs 46341501662 and 46353281852 and locally. Narrowed to this state and to the five rows of its one capture phase. The entry retires at G-820's merge.",
       "g_ref": "va17 live-ref verification wave",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-24"
@@ -535,56 +375,8 @@
         ]
       },
       "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17d-diff-base-data.txt",
-      "g_ref": "va17 live-ref verification wave",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-24"
-    },
-    {
-      "id": "v17-v17d-diff-base-empty",
-      "scenario_pattern": "v17d",
-      "state_pattern": "diff-base-empty",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:Base|changes|Search|branches|Remembered)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17d-diff-base-empty.txt",
-      "g_ref": "va17 live-ref verification wave",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-24"
-    },
-    {
-      "id": "v17-v17d-diff-help",
-      "scenario_pattern": "v17d",
-      "state_pattern": "diff-help",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:Base|changes|Diff|Review|alt\\+↓|alt\\+↑|Next|right\\-click|Scroll|Down|ctrl\\+d|pgdn|shift\\+g|pagedown,|View|Split|files|Show|Switch|escape)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17d-diff-help.txt",
-      "g_ref": "va17 live-ref verification wave",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-24"
-    },
-    {
-      "id": "v17-v17d-diff-route-empty",
-      "scenario_pattern": "v17d",
-      "state_pattern": "diff-route-empty",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:Base|changes)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17d-diff-route-empty.txt",
-      "g_ref": "va17 live-ref verification wave",
+      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17d-diff-base-data.txt RE-POINTED 2026-11-30 (controller, batch VII): the vcs gate that only stops hg is G-495's; 5 rows in every set.",
+      "g_ref": "G-495",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-24"
     },
@@ -599,8 +391,8 @@
         ]
       },
       "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17d-diff-route-git.txt",
-      "g_ref": "va17 live-ref verification wave",
+      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17d-diff-route-git.txt RE-POINTED 2026-11-30 (controller, batch VII): the vcs gate that only stops hg is G-495's; 1 row in every set.",
+      "g_ref": "G-495",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-24"
     },
@@ -615,24 +407,8 @@
         ]
       },
       "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17d-diff-source-git.txt",
-      "g_ref": "va17 live-ref verification wave",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-24"
-    },
-    {
-      "id": "v17-v17d-diff-source",
-      "scenario_pattern": "v17d",
-      "state_pattern": "diff-source",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:Base|changes|Branch|Committed|Uncommitted)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17d-diff-source.txt",
-      "g_ref": "va17 live-ref verification wave",
+      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17d-diff-source-git.txt RE-POINTED 2026-11-30 (controller, batch VII): the vcs gate that only stops hg is G-495's; 2 rows in every set.",
+      "g_ref": "G-495",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-24"
     },
@@ -647,8 +423,8 @@
         ]
       },
       "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17e-tooldialog.txt",
-      "g_ref": "va17 live-ref verification wave",
+      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17e-tooldialog.txt RE-POINTED 2026-11-30 (controller, batch VII): the tool card's click surface is G-815's; 6 rows in every set.",
+      "g_ref": "G-815",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-24"
     },
@@ -663,8 +439,8 @@
         ]
       },
       "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17f-mention-complete.txt",
-      "g_ref": "va17 live-ref verification wave",
+      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17f-mention-complete.txt RE-POINTED 2026-11-30 (controller, batch VII): line 16 is the clipped wordmark (G-817); lines 17-18 are the equal-score order (G-821, awaiting the owner).",
+      "g_ref": "G-817 (line 16), G-821 (the order rows)",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-24"
     },
@@ -679,8 +455,8 @@
         ]
       },
       "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17f-mention-dedup.txt",
-      "g_ref": "va17 live-ref verification wave",
+      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17f-mention-dedup.txt RE-POINTED 2026-11-30 (controller, batch VII): line 20 is the equal-score order (G-821, awaiting the owner).",
+      "g_ref": "G-821",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-24"
     },
@@ -695,8 +471,8 @@
         ]
       },
       "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17f-mention-second-arrow.txt",
-      "g_ref": "va17 live-ref verification wave",
+      "justification": "ADJUDICATED (controller 2026-11-24): live-ref paired export by lane va17 — a confirmed known divergence registered as G-48x (component-audit wave, fix scheduled P1/P2). Not accepted as permanent: the entry goes stale (tip-only) when the fix lands; re-triage if the shape survives the fix wave. Frame evidence: .test-logs/diff-reports/v17f-mention-second-arrow.txt RE-POINTED 2026-11-30 (controller, batch VII): line 16 is the clipped wordmark (G-817); lines 17, 18 and 20 are the equal-score order (G-821, awaiting the owner).",
+      "g_ref": "G-817 (line 16), G-821 (the order rows)",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-24"
     },
@@ -781,86 +557,6 @@
       "adjudicated_at": "2026-11-25"
     },
     {
-      "id": "v19-v19sub-done",
-      "scenario_pattern": "v19sub",
-      "state_pattern": "done",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:AIN|mini|PLA|hello|K|REALCHAIN\\-REPLAY\\-OK|sub|Build|nt|rou|nd\\-|p|omp|let|ed\\.|┃)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-25): v19sub paired exports retained as anchor-wave (va25) evidence — the realchain test is #[ignore]d by controller ruling (rig cannot drive a running child session: mini localDirectory chdir, ref CSI 6n probe viewport corruption, 3-col transcript layout — lane forensics in the va19 report); G-482's fix itself is landed and unit-anchored (mini_subagent_footer). Deferred face: va25.",
-      "g_ref": "va19 T9 anchor downgrade",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-25"
-    },
-    {
-      "id": "v19-v19sub-inspector-mid",
-      "scenario_pattern": "v19sub",
-      "state_pattern": "inspector-mid",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:mini|hello|┃|Check|subagent|Review|does\\.)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-25): v19sub paired exports retained as anchor-wave (va25) evidence — the realchain test is #[ignore]d by controller ruling (rig cannot drive a running child session: mini localDirectory chdir, ref CSI 6n probe viewport corruption, 3-col transcript layout — lane forensics in the va19 report); G-482's fix itself is landed and unit-anchored (mini_subagent_footer). Deferred face: va25.",
-      "g_ref": "va19 T9 anchor downgrade",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-25"
-    },
-    {
-      "id": "v19-v19sub-inspector-settled",
-      "scenario_pattern": "v19sub",
-      "state_pattern": "inspector-settled",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:AIN|mini|PLA|hello|K|REALCHAIN\\-REPLAY\\-OK|sub|Build|nt|rou|Check|tri|subagent|Review|let|Parser|┃|nd|err|or|rec|ove|ry\\.|No|de|fec|ts|fou|nd\\.)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-25): v19sub paired exports retained as anchor-wave (va25) evidence — the realchain test is #[ignore]d by controller ruling (rig cannot drive a running child session: mini localDirectory chdir, ref CSI 6n probe viewport corruption, 3-col transcript layout — lane forensics in the va19 report); G-482's fix itself is landed and unit-anchored (mini_subagent_footer). Deferred face: va25.",
-      "g_ref": "va19 T9 anchor downgrade",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-25"
-    },
-    {
-      "id": "v19-v19sub-menu",
-      "scenario_pattern": "v19sub",
-      "state_pattern": "menu",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:mini|hello|Select|Search|Check|▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-25): v19sub paired exports retained as anchor-wave (va25) evidence — the realchain test is #[ignore]d by controller ruling (rig cannot drive a running child session: mini localDirectory chdir, ref CSI 6n probe viewport corruption, 3-col transcript layout — lane forensics in the va19 report); G-482's fix itself is landed and unit-anchored (mini_subagent_footer). Deferred face: va25.",
-      "g_ref": "va19 T9 anchor downgrade",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-25"
-    },
-    {
-      "id": "v19-v19sub-running",
-      "scenario_pattern": "v19sub",
-      "state_pattern": "running",
-      "shape": {
-        "kind": "regex",
-        "any_contains": [
-          "(?:mini|hello|┃|interrupt|subagent)"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-25): v19sub paired exports retained as anchor-wave (va25) evidence — the realchain test is #[ignore]d by controller ruling (rig cannot drive a running child session: mini localDirectory chdir, ref CSI 6n probe viewport corruption, 3-col transcript layout — lane forensics in the va19 report); G-482's fix itself is landed and unit-anchored (mini_subagent_footer). Deferred face: va25.",
-      "g_ref": "va19 T9 anchor downgrade",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-25"
-    },
-    {
       "id": "w13-perm-always-timing",
       "scenario_pattern": "w13-perm-always",
       "state_pattern": "*",
@@ -880,11 +576,11 @@
       "shape": {
         "kind": "regex",
         "any_contains": [
-          "(?:▀▀▀▀|Restarting|Your|Ask)"
+          "[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Restarting service"
         ]
       },
-      "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-25): settled-state stable one-row seat delta — the port's 5-row reconnecting box sits one row higher than ref (spinner/copy/composer-merge rows offset by 1); spinner-phase lines ride the same capture. Registered as G-500, fix wave va22. Frame evidence: .test-logs/diff-reports/v20-reconnecting5-loss-settled.txt",
+      "classification": "framework-diff",
+      "justification": "ADJUDICATED (controller 2026-11-30, batch VII): the state named settled is captured while the restart spinner still animates (crates/oc-tui/tests/realchain_v20.rs:150-171 — G-820); line 18 is a spinner-frame flip in two of the four evidence sets (run 2, run 3) and EXACT in run 1 and locally (re-read on the final tree's re-export 0258ba18). Narrowed to that state and to the spinner glyph on the restart line. The entry retires at G-820's merge.",
       "g_ref": "G-500 (G-477 residue)",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-25"
@@ -910,7 +606,8 @@
         ]
       },
       "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-26): the exported model-member values row — the ref lists the 5 effort variants while the port lists none (variant persistence/pref surface) = the OPEN G-515 (wave va22c); this anchor is G-515's paired evidence. Frame evidence: .test-logs/diff-reports/v21b-tabs-model-values.txt"
+      "justification": "ADJUDICATED (controller 2026-11-26): the exported model-member values row — the ref lists the 5 effort variants while the port lists none (variant persistence/pref surface) = the OPEN G-515 (wave va22c); this anchor is G-515's paired evidence. Frame evidence: .test-logs/diff-reports/v21b-tabs-model-values.txt RE-POINTED 2026-11-30 (controller, batch VII): lines 7-8 (`variants=[...]` against `variants=[]`) are the config-provider resolution gap G-816's, not G-515's; 2 rows in every set.",
+      "g_ref": "G-816"
     },
     {
       "id": "v21b-tabs-model-location-elide",
@@ -947,7 +644,8 @@
         ]
       },
       "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-27): the va21f new anchors' first-round corpus (86 rows across 10 states) - a MIXED bag pending R29 decomposition: (a) the version pill vlocal vs v2.0.24 (the version-pill normalizer exists for the v17 family but is not applied on the v21f scenarios - a harness normalization gap); (b) the REALCHAIN-REPLAY-OK marker renders VERTICALLY on the rust side (4 chars/row - the narrow-width wrap face, the G-517 toast-wrap family's next instance); (c) the footer's provider label ('Replay Anthropic' vs 'replay/claude-opus-4-7'), the missing '38 (0%)' context counter, and the __MS__ escape (the timings normalizer missing the rust footer arm); (d) the prompt echo glyph '> ' vs the ref's \\u203a and a one-row offset in the echo block. R29 must split these into register entries (real gaps) vs normalizer extensions (framework). Frame evidence: .test-logs/diff-reports/v21f-*.txt"
+      "justification": "ADJUDICATED (controller 2026-11-27): the va21f new anchors' first-round corpus (86 rows across 10 states) - a MIXED bag pending R29 decomposition: (a) the version pill vlocal vs v2.0.24 (the version-pill normalizer exists for the v17 family but is not applied on the v21f scenarios - a harness normalization gap); (b) the REALCHAIN-REPLAY-OK marker renders VERTICALLY on the rust side (4 chars/row - the narrow-width wrap face, the G-517 toast-wrap family's next instance); (c) the footer's provider label ('Replay Anthropic' vs 'replay/claude-opus-4-7'), the missing '38 (0%)' context counter, and the __MS__ escape (the timings normalizer missing the rust footer arm); (d) the prompt echo glyph '> ' vs the ref's \\u203a and a one-row offset in the echo block. R29 must split these into register entries (real gaps) vs normalizer extensions (framework). Frame evidence: .test-logs/diff-reports/v21f-*.txt RE-POINTED 2026-11-30 (controller, batch VII): the band seat and the menu-panel rows are G-489's, the model label and the provider group G-490's; 21 rows in every real-runner run.",
+      "g_ref": "G-489, G-490"
     },
     {
       "id": "v21g-rs-g489-g490-residuals",
@@ -1050,7 +748,8 @@
         ]
       },
       "classification": "pending-fix",
-      "justification": "ADJUDICATED (controller 2026-11-28): va21h's resume-agent anchor (the va19sub two-phase re-export pattern — the v21g-rs precedent). Every residual row is the registered mini-frontend family: G-490 (the model group 'replay/claude-opus-4-7' vs 'claude-opus-4-7', the provider group 'replay' vs 'Replay Anthropic') and G-489 (the composer/statusline seating offset — the `┃` rows and the statusline rows shifted between the two ends). The agent face itself is EXACT on both ends in all three states (first-turn-settled / resume-settled / resume-second-turn read 'Plan'; the pre-fix port read 'Build') — 'Build' is deliberately NOT in this entry's shape, so a regression to it resurfaces as un-adjudicated. Before/after divergence counts 5→5 and 4→4; the third state is new (R30's un-anchored \"a new turn on --continue\"). Frame evidence: .test-logs/diff-reports/v21h-rs-*.txt"
+      "justification": "ADJUDICATED (controller 2026-11-28): va21h's resume-agent anchor (the va19sub two-phase re-export pattern — the v21g-rs precedent). Every residual row is the registered mini-frontend family: G-490 (the model group 'replay/claude-opus-4-7' vs 'claude-opus-4-7', the provider group 'replay' vs 'Replay Anthropic') and G-489 (the composer/statusline seating offset — the `┃` rows and the statusline rows shifted between the two ends). The agent face itself is EXACT on both ends in all three states (first-turn-settled / resume-settled / resume-second-turn read 'Plan'; the pre-fix port read 'Build') — 'Build' is deliberately NOT in this entry's shape, so a regression to it resurfaces as un-adjudicated. Before/after divergence counts 5→5 and 4→4; the third state is new (R30's un-anchored \"a new turn on --continue\"). Frame evidence: .test-logs/diff-reports/v21h-rs-*.txt RE-POINTED 2026-11-30 (controller, batch VII): the same mini faces as above; 14 rows in every set.",
+      "g_ref": "G-489, G-490"
     },
     {
       "id": "w13-perm-ask2-presentation",
@@ -1063,27 +762,10 @@
         ]
       },
       "classification": "pending-fix",
-      "justification": "PENDING-FIX (controller 2026-11-29): DIVERGENCES G-604 + Open-gaps item 2. The stw13 lane's NEW ask2 states (the second, edit-tool ask) are whole-screen divergent because the port's 13-row borderless permission dock replaces the ref's 8-row composer-slot block: every transcript row above it shifts, and the block itself differs - ref 'Edit README.md' + the PatchDiff rows '1 - # t9 sandbox project' / '1 + # t9 sandbox project (tests green)' (routes/session/permission.tsx:22-110 EditBody), port the raw unified patch 'Index: README.md' / '===...' / '--- README.md' / '+++ README.md' / '@@ -1,1 +1,1 @@' / '-#' / '+#' (frames .test-logs/t9-pair-w13-po-ask2-{ref,rust}-1795893528.txt). The shape is deliberately the WHOLE state (any divergent row): the placement shift touches every row. MASKING CAVEAT: a G-598 regression at this state (a blanked rust transcript) would match this entry too - the G-598 tripwires are the rust-needle SURVEY rows the lane exports for these states (w13-perm-*-ask2-rust-needles, EXACT when the rust needles are present), which this entry's state pattern does not cover. The entry must DISAPPEAR when lane vperm lands (the states turn EXACT), then it is retired.",
-      "g_ref": "stw13 lane anchor export 2026-11-29 03:18:48 (tree 1ca1ee61 content)",
+      "justification": "PENDING-FIX (controller 2026-11-29): DIVERGENCES G-604 + Open-gaps item 2. The stw13 lane's NEW ask2 states (the second, edit-tool ask) are whole-screen divergent because the port's 13-row borderless permission dock replaces the ref's 8-row composer-slot block: every transcript row above it shifts, and the block itself differs - ref 'Edit README.md' + the PatchDiff rows '1 - # t9 sandbox project' / '1 + # t9 sandbox project (tests green)' (routes/session/permission.tsx:22-110 EditBody), port the raw unified patch 'Index: README.md' / '===...' / '--- README.md' / '+++ README.md' / '@@ -1,1 +1,1 @@' / '-#' / '+#' (frames .test-logs/t9-pair-w13-po-ask2-{ref,rust}-1795893528.txt). The shape is deliberately the WHOLE state (any divergent row): the placement shift touches every row. MASKING CAVEAT: a G-598 regression at this state (a blanked rust transcript) would match this entry too - the G-598 tripwires are the rust-needle SURVEY rows the lane exports for these states (w13-perm-*-ask2-rust-needles, EXACT when the rust needles are present), which this entry's state pattern does not cover. The entry must DISAPPEAR when lane vperm lands (the states turn EXACT), then it is retired. RE-POINTED 2026-11-30 (controller, batch VII): the ask2 presentation is G-604's own anchor (`w13-perm-*` / `ask2`); 66 rows locally.",
+      "g_ref": "G-604",
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-29"
-    },
-    {
-      "id": "v22a-marquee-footer-path-tailless-midtag-ellipsis",
-      "scenario_pattern": "v22a-marquee",
-      "state_pattern": "*",
-      "shape": {
-        "kind": "regex",
-        "ref_contains": [
-          "t9w1-\\d+-v22ama[a-z]*…/project"
-        ]
-      },
-      "classification": "pending-fix",
-      "justification": "RE-ADJUDICATED (controller 2026-11-29, hr599 merge): the 2026-11-29 stclk-merge adjudication of this row (\"normalization-coverage gap, not a render divergence\") was WRONG. Both ends truncate the location label with the same ported util (ref packages/tui/src/component/prompt/index.tsx:1621-1626 with packages/tui/src/ui/file-path.tsx:31; port crates/oc-tui/src/components/composer/render.rs:860-867) but with different width budgets: in the settled pre-hr599 exports the ref cut inside the root's last component (t9w1-489858-v22ama.../project) while the port showed the full root — a real, user-visible difference that only a long project path exposes (which is why the three states read EXACT with a short sandbox stamp and 1-row with a long one). The same face as v21b-tabs-model-location-elide. The row is INVISIBLE today: hr599 WP6a re-expands the tail-less mid-tag ellipsis, which is a product truncation and not a sandbox artifact — lane locl1 (G-743) removes that re-expansion; until then this entry matches nothing.",
-      "g_ref": "G-766 — the paired rig's sandbox-root asymmetry (the footer location label at the truncation util's fit boundary; the budgets are equal on both ends — G-744, closed as not a product gap); lane rig1 retires this entry",
-      "adjudicated_by": "controller",
-      "adjudicated_at": "2026-11-29",
-      "last_observed": "2026-11-29"
     },
     {
       "id": "v22a-marquee-footer-path-ellipsis-at-runner-root",
