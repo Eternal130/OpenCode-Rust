@@ -414,13 +414,59 @@ export default {
 "#,
     ),
     // 6 — tabs-model: the bounded-projection reads (enabled/list +
-    // model.current) surface in the toast after the first exchange.
+    // model.current) surface in the toast after the first exchange
+    // opened a tab. G-786 (ord1): the read is ANCHORED to the
+    // exchange itself — the v21-toast shape (wait until the
+    // exchange's session exists, then a dwell, then read once). The
+    // pre-ord1 timer started at each end's OWN `setup`, so a slow ref
+    // boot let the exchange land after the port's read (tabs=0
+    // against the ref's tabs=1 — the port's wordmark gates on
+    // nothing its `setup` controls). The poll window is 600 x 200 ms
+    // (120 s — the toast fixture's 300 covers the normal path's
+    // worst case at exactly its edge; this fixture must also cover
+    // the G-786 prove knob's extra 30 s exchange hold). The 6000 ms
+    // dwell is sized from the measured session->tab gap (the
+    // temporary v21-tabs-measure leg, 2026-12-01: port 0 ms, ref
+    // 102/106 ms at 100 ms poll granularity, solo and under the
+    // anchors profile) and matches the file's v21-toast dwell
+    // convention; the toast text, its duration and the test's
+    // capture sequence are unchanged.
     (
         "v21-tabs-model",
         r#"export default {
   id: "v21.tabs.tui",
-  setup(ctx) {
-    setTimeout(() => {
+  async setup(ctx) {
+    const listSessions = async () => {
+      const raw =
+        ctx.data && ctx.data.session && typeof ctx.data.session.list === "function"
+          ? ctx.data.session.list()
+          : await ctx.session.list();
+      return Array.isArray(raw)
+        ? raw
+        : raw && Array.isArray(raw.data)
+          ? raw.data
+          : [];
+    };
+    const waitSession = async () => {
+      for (let i = 0; i < 600; i++) {
+        try {
+          const target = (await listSessions()).find(
+            (session) => session && typeof session.id === "string",
+          );
+          if (target) return target;
+        } catch {}
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      return undefined;
+    };
+    (async () => {
+      await waitSession();
+      // The dwell AFTER the session exists: the tab this read targets
+      // opens within the create round-trip on the slow end (the ref
+      // navigates optimistically, the port after the response); the
+      // measured gap is <= ~0.1 s on both ends, the 6 s dwell covers
+      // it with the v21-toast dwell's margin.
+      await new Promise((resolve) => setTimeout(resolve, 6000));
       let tabs = [];
       try {
         tabs = ctx.ui.tabs.list() || [];
@@ -436,7 +482,7 @@ export default {
         message: "tabs=" + tabs.length + " model=" + modelText,
         duration: 600000,
       });
-    }, 9000);
+    })();
     return () => {};
   },
 };
@@ -520,12 +566,15 @@ fn exchange(rig: &mut V21Rig) {
     assert!(rust_ok && ref_ok, "V21 exchange RED: rust={rust_ok} ref={ref_ok}");
 }
 
-fn capture_pair(rig: &V21Rig, scenario: &str, state: &str) {
+/// Capture + export one state; returns the two NORMALIZED grids (the
+/// G-786 forced-late leg asserts on the exported probe lines).
+fn capture_pair(rig: &V21Rig, scenario: &str, state: &str) -> (String, String) {
     let ref_grid = rig.normalize(&capture_settled(&rig.ref_tui));
     let rust_grid = rig.normalize(&capture_settled(&rig.rust_tui));
     dump_grid(&format!("v21-{scenario}-{state}-ref"), &ref_grid);
     dump_grid(&format!("v21-{scenario}-{state}-rust"), &rust_grid);
     export_grid_diff(&format!("v21-{scenario}"), state, &ref_grid, &rust_grid);
+    (ref_grid, rust_grid)
 }
 
 // ===========================================================================
@@ -653,15 +702,68 @@ fn v21_router_home_dup_pair() {
 // ===========================================================================
 // Anchor 6 — tabs-model: the bounded-projection reads
 // (`ctx.ui.tabs.list()` + `ctx.ui.model.current()`) surface in the
-// fixture's t+9 s toast after the first exchange opened a tab.
+// fixture's toast after the first exchange opened a tab.
+//
+// G-786 (lane ord1) — the PROVE-FIRST knob, kept and documented:
+// `V21_TABS_MODEL_FORCE_LATE=1` holds the exchange until the port's
+// fixture toast is on screen (the pre-ord1 shape's read result — the
+// t+9 s-from-`setup` timer could fire BEFORE the exchange was written
+// when the ref booted slowly, exporting `tabs=0` against the ref's
+// `tabs=1`), or until the window burns out (the post-ord1 shape's
+// toast only follows the exchange, so the needle can never precede
+// it). The leg then asserts BOTH exported frames carry `tabs=1` —
+// red on the unfixed tree (the port frame carries `tabs=0`), green
+// on the fixed one. The needle poll reads the SCREEN (diff repaints
+// fragment the raw stream — the same class as `wait_both_screens`);
+// the export still runs before the verdict, so the leg's evidence
+// lands in diff-reports exactly like the default path's. The DEFAULT
+// path (env unset) is byte-identical to the pre-ord1 capture
+// sequence: boot_both -> exchange -> settle(10) -> capture.
 // ===========================================================================
 #[test]
 fn v21_tabs_model_pair() {
     skip_without_ref_lane!();
     let mut rig = v21_rig("v21-tabs-model", "v21-tabs-model");
     boot_both(&mut rig);
+    let mut forced_late = false;
+    let mut toast_seen = false;
+    if std::env::var_os("V21_TABS_MODEL_FORCE_LATE").is_some() {
+        forced_late = true;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if rig.rust_tui.screen_text().contains("v21 tabs+model") {
+                toast_seen = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        eprintln!(
+            "V21 G-786 forced-late leg: fixture toast seen on the port BEFORE the exchange = {toast_seen}"
+        );
+    }
     exchange(&mut rig);
     settle(10);
-    capture_pair(&rig, "tabs-model", "after-exchange");
+    let (ref_grid, rust_grid) = capture_pair(&rig, "tabs-model", "after-exchange");
+    if forced_late {
+        assert!(
+            !toast_seen,
+            "V21 G-786 forced-late RED: the fixture toast preceded the exchange — \
+             the read is still armed from `setup`, not the exchange (G-786)"
+        );
+        let ref_probe = tabs_probe_line(&ref_grid);
+        let rust_probe = tabs_probe_line(&rust_grid);
+        assert!(
+            ref_probe.contains("tabs=1 model=") && rust_probe.contains("tabs=1 model="),
+            "V21 G-786 forced-late RED: the read must land AFTER the exchange it \
+             targets; ref probe: {ref_probe:?} rust probe: {rust_probe:?}"
+        );
+    }
     drop(rig);
+}
+
+/// The tabs-model probe line of an exported (normalized) grid — the
+/// toast's message row, or the historical "(probe line absent)" shape
+/// when the toast never rendered.
+fn tabs_probe_line(grid: &str) -> &str {
+    grid.lines().find(|line| line.contains("tabs=")).unwrap_or("(probe line absent)")
 }
