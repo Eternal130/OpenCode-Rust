@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 ''''exec python3 -- "$0" "$@" # '''
-r"""Guard `ref_commit_copies` (G-794, lane ci2, 2026-11-30): pin the
-three hand copies of the reference commit.
+r"""Guard `ref_commit_copies` (G-794, lane ci2, 2026-11-30; N2 of the
+ci2 amendment): pin the three hand copies of the reference commit and
+the tag fetch beside them.
 
-WHAT IT CHECKS (static parse of the three workflow files)
+WHAT IT CHECKS (static parse of the workflow files and Cargo.toml)
 
   The pinned v2.0.24 reference source (anomalyco/opencode @
-  e7a34f09…) is hand-copied in exactly three places, each with its own
-  env key:
+  e7a34f09…) is hand-copied in exactly three COMMIT-pinned places,
+  each with its own env key:
 
     file                              key           consumer
     --------------------------------  ------------  ------------------------
@@ -21,9 +22,24 @@ WHAT IT CHECKS (static parse of the three workflow files)
   three values are present and EQUAL (a 40-hex assignment line
   `KEY: <sha>` in each file).
 
-  Rule: any copy whose value differs from the others is a violation;
-  a missing or renamed assignment line is a violation; a missing
-  workflow file is a guard error (exit 2).
+  N2 (the ci2 amendment) — the guard does NOT cover every other place
+  the commit or the ref version appears (recipe text and test
+  constants, not pin sites): tools/RELEASE.md's bump recipe (the
+  `git checkout <sha>` and `--ref <sha>` lines), crates/oc-server/
+  tests/app_archive_serve.rs's `const REF`, README.md's commit link.
+  The one TAG-shaped fetch IS guarded: .github/workflows/
+  realchain-diff.yml fetches the source by TAG NAME
+  (`refs/tags/v2.0.24.tar.gz` — a moving reference a re-pointed tag
+  would silently shift), so the guard pins the fetched tag to the
+  port's own `[workspace.package] version` in Cargo.toml (the port's
+  version IS the ref's version — a version bump re-pins the rule with
+  it, no new hand copy).
+
+  Rules: any copy whose value differs from the others is a violation;
+  a missing or renamed assignment line is a violation; a realchain-
+  diff.yml tag fetch that is absent or does not match the derived
+  `v<version>` is a violation; a missing workflow file or an
+  unreadable Cargo.toml is a guard error (exit 2).
 
   This guard is an invariant check with no baseline (like
   nextest_profile_parity): there is no acceptable drift state, so
@@ -41,6 +57,7 @@ Stdlib only; run directly (never through dev-gate, rule 2.1#2):
 import argparse
 import re
 import sys
+import tomllib
 from pathlib import Path
 
 GUARD = "ref_commit_copies"
@@ -48,15 +65,23 @@ GUARD = "ref_commit_copies"
 ROOT = Path(__file__).resolve().parents[2]
 
 # The three hand copies of the reference commit (file, env key, what
-# the key feeds). A fourth copy would NOT join this table by itself —
-# add it here when one appears (the guard then covers it too).
+# the key feeds). A fourth COMMIT copy would NOT join this table by
+# itself — add it here when one appears (the guard then covers it too).
 COPIES: list[tuple[str, str, str]] = [
     (".github/workflows/ci.yml", "ANCHORS_REF", "the anchors job's ref tarball"),
     (".github/workflows/release.yml", "APP_REF", "the web-UI dist build"),
     (".github/workflows/runtime-gates.yml", "PARITY_REF", "the runtime parity gates"),
 ]
 
+# The TAG-shaped fetch (N2): the file, and the URL shape it must use
+# with the tag derived from Cargo.toml's [workspace.package] version.
+TAG_FETCH_FILE = ".github/workflows/realchain-diff.yml"
+TAG_FETCH_RE = re.compile(
+    r"github\.com/anomalyco/opencode/archive/refs/tags/(v[^\s'\"/]*)\.tar\.gz"
+)
+
 ASSIGN_RE = re.compile(r"^\s*([A-Z_]+):\s*([0-9a-f]{40})\s*(?:#.*)?$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 class GuardError(Exception):
@@ -76,8 +101,31 @@ def ref_value(path: Path, key: str) -> str | None:
     return None
 
 
+def workspace_version(root: Path) -> str:
+    """The port's [workspace.package] version (= the ref's version)."""
+    path = root / "Cargo.toml"
+    try:
+        with open(path, "rb") as handle:
+            data = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise GuardError(f"cannot read {path}: {error}") from error
+    version = data.get("workspace", {}).get("package", {}).get("version")
+    if not isinstance(version, str) or not version:
+        raise GuardError(f"{path}: no [workspace.package] version")
+    return version
+
+
+def tag_fetches(path: Path) -> list[str]:
+    """The `refs/tags/<tag>.tar.gz` names realchain-diff.yml fetches."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise GuardError(f"cannot read {path}: {error}") from error
+    return sorted(set(TAG_FETCH_RE.findall(text)))
+
+
 def check(root: Path) -> tuple[list[dict], dict]:
-    """The single rule. Returns (violations, meta); violations are
+    """The rules. Returns (violations, meta); violations are
     {id, detail} with stable, sortable ids."""
     values: dict[str, str | None] = {}
     for rel, key, _what in COPIES:
@@ -125,7 +173,42 @@ def check(root: Path) -> tuple[list[dict], dict]:
         if len(present) == len(COPIES) and len(set(present.values())) == 1
         else None
     )
-    meta = {"copies": len(COPIES), "shared": shared or "?"}
+
+    # The tag rule (N2): realchain-diff.yml's fetch is pinned to the
+    # port's own version — a tag bump without a version bump (or a
+    # version bump that leaves the workflow on the old tag) is red.
+    tag_path = root / TAG_FETCH_FILE
+    if not tag_path.is_file():
+        raise GuardError(f"workflow file missing: {tag_path}")
+    version = workspace_version(root)
+    expected_tag = f"v{version}"
+    fetched = tag_fetches(tag_path)
+    if not fetched:
+        violations.append({
+            "id": f"ref-tag-fetch-missing:{TAG_FETCH_FILE}",
+            "detail": (
+                f"{TAG_FETCH_FILE} fetches no "
+                "github.com/anomalyco/opencode/archive/refs/tags/<tag>.tar.gz "
+                "(the fetch was moved or renamed — update the guard's "
+                "TAG_FETCH_FILE)"
+            ),
+        })
+    else:
+        for tag in fetched:
+            if tag != expected_tag:
+                violations.append({
+                    "id": f"ref-tag-fetch-drift:{TAG_FETCH_FILE}:{tag}",
+                    "detail": (
+                        f"{TAG_FETCH_FILE} fetches refs/tags/{tag}.tar.gz but "
+                        f"the port's [workspace.package] version is {version} "
+                        f"(expected refs/tags/{expected_tag}.tar.gz) — the tag "
+                        "fetch drifted from the port's version"
+                    ),
+                })
+    meta = {
+        "copies": len(COPIES), "shared": shared or "?",
+        "tag": expected_tag, "fetched": ", ".join(fetched) or "?",
+    }
     return violations, meta
 
 
@@ -150,7 +233,8 @@ def main() -> int:
     if meta["shared"] != "?":
         print(
             f"{GUARD}: ok — the {meta['copies']} hand copies of the reference "
-            f"commit agree at {meta['shared']}"
+            f"commit agree at {meta['shared']}; {TAG_FETCH_FILE} fetches "
+            f"refs/tags/{meta['tag']}.tar.gz (the port's version)"
         )
     else:
         print(f"{GUARD}: the reference commit's hand copies do not agree")

@@ -55,8 +55,15 @@ class RegistryError(Exception):
 def load_registry(path: Path) -> list[dict]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
+        # ValueError covers json.JSONDecodeError AND UnicodeDecodeError
+        # (invalid UTF-8 bytes — the pre-A1 form let the latter escape
+        # as a traceback and exit 1, an ordinary red).
         raise RegistryError(f"registry unreadable ({path}): {exc}") from exc
+    if not isinstance(data, dict):
+        # valid JSON that is not an object ([] / null): the pre-A1 form
+        # died on data.get with an AttributeError traceback.
+        raise RegistryError(f"registry {path} is not a JSON object")
     entries = data.get("entries")
     if not isinstance(entries, list):
         raise RegistryError(f"registry {path} carries no 'entries' list")

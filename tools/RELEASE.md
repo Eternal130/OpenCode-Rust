@@ -540,8 +540,11 @@ The repo ships two workflows:
   runner from `.github/workflows/ci.yml` — the reference source
   tarball (checksum-verified, G-794), the reference bun, the port's
   plugin bun and cargo-nextest (`.github/workflows/ci.yml`, the
-  anchors job's provisioning steps). The guards job runs every Python
-  unit test under `tools/` that runs standalone (G-791). Toolchain
+  anchors job's provisioning steps). The guards job runs the Python
+  unit tests under `tools/` — the list is derived by discovery (every
+  file defining `unittest.TestCase` with a `unittest.main()` entry,
+  minus a `cannot_run` table), plus the profile guard's
+  `--self-test` (G-791). Toolchain
   pinned via `rust-toolchain.toml` (1.99.0 = the
   version every gate ran on).
 - **`.github/workflows/release.yml`** — tag-triggered (`v*`):
@@ -696,8 +699,17 @@ binary. Revert the variable immediately after the emergency.
 
 ### Bumping the pinned ref
 
-`APP_REF` lives once, in the workflow `env:` block. A bump is a
-deliberate change (it swaps the shipped UI): dispatch `web-assets`
+`APP_REF` lives once as a PIN: the workflow `env:` block — the site
+the `ref_commit_copies` guard watches, together with ci.yml's
+`ANCHORS_REF` and runtime-gates.yml's `PARITY_REF` (the three commit
+copies must move together). The same commit also appears as recipe
+text (the `git checkout <sha>` / `--ref <sha>` lines below) and as
+test constants outside the guard's scope (crates/oc-server/tests/
+app_archive_serve.rs's `const REF`, README.md's commit link), and
+realchain-diff.yml fetches the source by the `v<version>` tag (pinned
+to Cargo.toml's `[workspace.package] version` by the same guard) —
+a bump touches all of them deliberately. A bump is a deliberate
+change (it swaps the shipped UI): dispatch `web-assets`
 alone first, inspect the size line, run the local smoke below against
 the produced archive, then cut the tag.
 

@@ -63,7 +63,7 @@ python3 tools/guards/acp_drift.py            # standalone guard (G-27, third_par
 python3 tools/guards/<name>.py               # run one
 ```
 
-The guards job of `.github/workflows/ci.yml` runs every Python unit test under `tools/` that runs standalone with the stdlib runner (`test_anchors_ci.py`, `test_adjudicate.py`, `record_proxy_test.py`, the guards' `*_units.py` files and `nextest_profile_parity.py --self-test`) — a new file that carries unittest.TestCase joins that step when it lands (G-791).
+The guards job of `.github/workflows/ci.yml` runs the Python unit tests under `tools/` — a DERIVED list: every file that defines `unittest.TestCase` and carries a `unittest.main()` entry (the `*_units.py` files, `test_anchors_ci.py`, `test_adjudicate.py`, `record_proxy_test.py`, `tui_fullscreen_selftest.py`) plus `nextest_profile_parity.py --self-test`; the files that cannot run in CI sit in the step's `cannot_run` table with a reason (G-791, S3b of the ci2 amendment).
 
 Coverage includes config_consumers / event_schema / command_keymap / ledger_integrity (register integrity) / process_safety and more — after touching schema/events/keybinds/ledgers, run the corresponding guard.
 

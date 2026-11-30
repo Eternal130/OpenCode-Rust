@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -118,11 +119,20 @@ def make_tree(merge_names: list[str] | None, pty_names: list[str] | None,
 
 # A real-shaped JUnit: one suite per expected target, each carrying one
 # clean pair testcase (seconds) plus harness unit testcases
-# (milliseconds; the 8 g599 tests every anchor binary also runs).
-def make_junit(path: Path, targets: list[str], pair_time: str = "3.2") -> None:
+# (milliseconds; the g599 tests every anchor binary also runs).
+# `ignored` (target -> names) adds the designed #[ignore] shape (B1):
+# reported <skipped> testcases with time 0 in that target's suite.
+def make_junit(path: Path, targets: list[str], pair_time: str = "3.2",
+               ignored: dict[str, list[str]] | None = None) -> None:
+    ignored = ignored or {}
     suites = []
     for target in targets:
         cases = [f'  <testcase name="pair_face_{target}" classname="oc-tui::{target}" time="{pair_time}"></testcase>']
+        for name in ignored.get(target, []):
+            cases.append(
+                f'  <testcase name="{name}" classname="oc-tui::{target}" '
+                f'time="0.0"><skipped message="ignored"/></testcase>'
+            )
         for i in range(8):
             cases.append(
                 f'  <testcase name="realchain_harness::g599_hr599_unit_tests::unit_{i}" '
@@ -140,19 +150,52 @@ def make_junit(path: Path, targets: list[str], pair_time: str = "3.2") -> None:
     )
 
 
-# A real-shaped `cargo nextest list` output for the given targets: one
-# line per test as `<binary-id> <name>`, harness unit tests included
-# (the gate filters them — they are never pair tests), plus a cargo
-# progress line to prove the parser skips non-test noise.
-def make_list(path: Path, targets: list[str]) -> None:
-    lines = ["   Compiling oc-tui v2.0.24 (/synthetic/oc-tui)"]
+# A real-shaped `cargo nextest list --message-format json` output for
+# the given targets: one rust-suites entry per binary, harness unit
+# tests included (the gate filters them — they are never pair tests)
+# and the `ignored` flag carried per testcase — the field the B1 fix
+# keys on (the plain list format DROPS ignored tests silently, which
+# made their reported JUnit skip an `unexpected test`).
+def make_list(path: Path, targets: list[str],
+              ignored: dict[str, list[str]] | None = None) -> None:
+    ignored = ignored or {}
+    suites: dict[str, dict] = {}
+    count = 0
     for target in targets:
+        testcases: dict[str, dict] = {}
         for i in range(8):
-            lines.append(
-                f"oc-tui::{target} realchain_harness::g599_hr599_unit_tests::unit_{i}"
-            )
-        lines.append(f"oc-tui::{target} pair_face_{target}")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            testcases[f"realchain_harness::g599_hr599_unit_tests::unit_{i}"] = {
+                "kind": "test", "ignored": False,
+                "filter-match": {"status": "matches"},
+            }
+            count += 1
+        testcases[f"pair_face_{target}"] = {
+            "kind": "test", "ignored": False,
+            "filter-match": {"status": "matches"},
+        }
+        count += 1
+        for name in ignored.get(target, []):
+            testcases[name] = {
+                "kind": "test", "ignored": True,
+                "filter-match": {"status": "mismatch", "reason": "ignored"},
+            }
+            count += 1
+        suites[f"oc-tui::{target}"] = {
+            "package-name": "oc-tui", "binary-id": f"oc-tui::{target}",
+            "binary-name": target,
+            "package-id": "path+file:///synthetic/oc-tui#2.0.24",
+            "kind": "test", "binary-path": f"/synthetic/target/debug/{target}",
+            "build-platform": "target", "cwd": "/synthetic",
+            "status": "listed", "testcases": testcases,
+        }
+    path.write_text(
+        json.dumps({
+            "rust-build-meta": {"target-directory": "/synthetic/target"},
+            "test-count": count,
+            "rust-suites": suites,
+        }),
+        encoding="utf-8",
+    )
 
 
 def make_run_log(path: Path, wall: str = "1923.490", ansi: bool = False) -> None:
@@ -308,7 +351,8 @@ class GateCheck(ModuleFixture):
             rc, out = self.gate(junit, lst)
         self.assertEqual(rc, 0, out)
         self.assertIn("ok — 15 targets", out)
-        self.assertIn("expected = ran = 15 clean pair tests", out)
+        self.assertIn("expected = ran = 15", out)
+        self.assertIn("clean = 15", out)
 
     def test_red_on_a_vacuous_time(self) -> None:
         # WP2 (e): a hand-made XML whose testcase carries time="0.005"
@@ -350,10 +394,14 @@ class GateCheck(ModuleFixture):
         self.assertIn("failure", out)
 
     def test_red_when_a_target_suite_is_missing(self) -> None:
+        # The list (from the archive) derives v22a's test, but the junit
+        # carries no suite for it — red naming the target.
         with tempfile.TemporaryDirectory() as raw:
-            junit, lst = self.fixture(
-                Path(raw), [t for t in sorted(REAL_ANCHORS) if t != "realchain_v22a"]
-            )
+            tmp = Path(raw)
+            junit = tmp / "junit.xml"
+            lst = tmp / "expected.json"
+            make_junit(junit, [t for t in sorted(REAL_ANCHORS) if t != "realchain_v22a"])
+            make_list(lst, sorted(REAL_ANCHORS))
             rc, out = self.gate(junit, lst)
         self.assertEqual(rc, 1, out)
         self.assertIn("realchain_v22a", out)
@@ -403,7 +451,62 @@ class GateCheck(ModuleFixture):
             junit, lst = self.fixture(Path(raw), shard1)
             rc, out = self.gate(junit, lst, ["--shard=1", "--of=3"])
         self.assertEqual(rc, 0, out)
-        self.assertIn(f"expected = ran = {len(shard1)} clean pair tests", out)
+        self.assertIn(f"expected = ran = {len(shard1)}", out)
+
+    def test_the_ignored_anchor_test_is_recognised_not_red(self) -> None:
+        # B1 (the ci2 amendment, the blocker): the REAL shape —
+        # realchain_va19's v19sub_menu_pair is #[ignore]d. The JSON list
+        # carries it with ignored=true (the PLAIN list format drops
+        # ignored tests silently, which made the JUnit's reported skip
+        # an `unexpected test` — the gate was red on every real run),
+        # and the JUnit (report-skipped = all) reports it as a skipped
+        # testcase with time 0. rc 0; the line states
+        # expected = ran = 15 (the RUNNABLE set) and ignored = 1.
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            junit, lst = tmp / "junit.xml", tmp / "expected.json"
+            make_junit(junit, sorted(REAL_ANCHORS),
+                       ignored={"realchain_va19": ["v19sub_menu_pair"]})
+            make_list(lst, sorted(REAL_ANCHORS),
+                      ignored={"realchain_va19": ["v19sub_menu_pair"]})
+            rc, out = self.gate(junit, lst)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("expected = ran = 15", out)
+        self.assertIn("ignored = 1", out)
+        self.assertNotIn("v19sub_menu_pair", out)
+
+    def test_an_ignored_test_absent_from_the_junit_is_still_green(self) -> None:
+        # report-skipped is what puts the ignored skip into the JUnit;
+        # its absence (a config change) is not a vacuity — the ignored
+        # count comes from the list, not the JUnit.
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            junit, lst = tmp / "junit.xml", tmp / "expected.json"
+            make_junit(junit, sorted(REAL_ANCHORS))
+            make_list(lst, sorted(REAL_ANCHORS),
+                      ignored={"realchain_va19": ["v19sub_menu_pair"]})
+            rc, out = self.gate(junit, lst)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ignored = 1", out)
+
+    def test_a_skip_outside_the_ignored_set_is_still_red(self) -> None:
+        # The exemption is keyed on the list's ignored flag — a plain
+        # skipped testcase (the ref-lane skip shape) that the list does
+        # NOT mark ignored stays an unclean red, by name.
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            junit, lst = tmp / "junit.xml", tmp / "expected.json"
+            make_junit(junit, sorted(REAL_ANCHORS))
+            text = junit.read_text(encoding="utf-8")
+            text = text.replace(
+                '<testcase name="pair_face_realchain_stclk" classname="oc-tui::realchain_stclk" time="3.2"></testcase>',
+                '<testcase name="pair_face_realchain_stclk" classname="oc-tui::realchain_stclk" time="0.004"><skipped message="Skipped: ref checkout unavailable"/></testcase>',
+            )
+            junit.write_text(text, encoding="utf-8")
+            make_list(lst, sorted(REAL_ANCHORS))
+            rc, out = self.gate(junit, lst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("unclean testcase pair_face_realchain_stclk", out)
 
     def test_set_equality_the_wrong_shards_list_is_red(self) -> None:
         # The complement leg: shard 1's gate against shard 2's list —
@@ -435,12 +538,28 @@ class GateCheck(ModuleFixture):
             lst.write_text("", encoding="utf-8")
             rc, out = self.gate(junit, lst)
         self.assertEqual(rc, 1, out)
-        self.assertIn("carries no non-harness test", out)
+        self.assertIn("unparseable as JSON", out)
 
-    def test_expected_list_filters_harness_names_and_cargo_noise(self) -> None:
-        # The list carries the g599 harness unit tests and a Compiling
-        # line: neither may reach the expected set (green run proves it
-        # — a harness name in the set would be expected-but-missing).
+    def test_a_non_json_expected_list_is_red(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            junit, lst = self.fixture(Path(raw))
+            lst.write_text("oc-tui::realchain_stclk plain lines", encoding="utf-8")
+            rc, out = self.gate(junit, lst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("unparseable as JSON", out)
+
+    def test_a_list_without_rust_suites_is_red(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            junit, lst = self.fixture(Path(raw))
+            lst.write_text('{"nope": 1}', encoding="utf-8")
+            rc, out = self.gate(junit, lst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("no 'rust-suites' table", out)
+
+    def test_expected_list_filters_harness_names(self) -> None:
+        # The list carries the g599 harness unit tests: none may reach
+        # the expected set (green run proves it — a harness name in the
+        # set would be expected-but-missing).
         with tempfile.TemporaryDirectory() as raw:
             junit, lst = self.fixture(Path(raw))
             rc, out = self.gate(junit, lst)
@@ -477,6 +596,9 @@ class GateCheck(ModuleFixture):
         # (retry-recovered tests are a soak metric, not a gate red).
         # G-789: the gate PRINTS the flaky count (the pre-ci2 output
         # carried none — a flaky soak run read the same as a clean one).
+        # S1 (the ci2 amendment): the ok line prints expected, ran and
+        # clean as separate numbers — `expected = ran = <clean>` was
+        # false whenever a flaky PASS existed (clean excludes it).
         with tempfile.TemporaryDirectory() as raw:
             junit, lst = self.fixture(Path(raw))
             text = junit.read_text(encoding="utf-8")
@@ -490,7 +612,9 @@ class GateCheck(ModuleFixture):
             junit.write_text(text, encoding="utf-8")
             rc, out = self.gate(junit, lst)
         self.assertEqual(rc, 0, out)
-        self.assertIn("flaky=1", out)
+        self.assertIn("expected = ran = 15", out)
+        self.assertIn("clean = 14", out)
+        self.assertIn("flaky = 1", out)
 
     def test_gate_uses_the_same_shard_slice_as_filter(self) -> None:
         # Shard 1 of 3 expects only ITS targets: a junit carrying the
@@ -535,10 +659,13 @@ class VerdictLine(ModuleFixture):
     def setUp(self):
         self.root = make_tree(REAL_ANCHORS + [CANARY], REAL_ANCHORS, REAL_TARGETS)
 
-    def verdict(self, junit: Path, log: Path, extra: list[str] | None = None):
+    def verdict(self, junit: Path, log: Path, lst: Path | None = None,
+                extra: list[str] | None = None):
+        argv = ["--junit", str(junit), "--log", str(log)]
+        if lst is not None:
+            argv += ["--expected-list", str(lst)]
         return self.run_verdict(
-            self.root,
-            ["--junit", str(junit), "--log", str(log), *self.base_args(), *(extra or [])],
+            self.root, [*argv, *self.base_args(), *(extra or [])],
         )
 
     def base_args(self) -> list[str]:
@@ -547,24 +674,29 @@ class VerdictLine(ModuleFixture):
     def test_green_shape_of_the_verdict_line(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
-            junit, lst = Path(tmp / "junit.xml"), tmp / "expected.txt"
+            junit, lst = tmp / "junit.xml", tmp / "expected.json"
             make_junit(junit, sorted(REAL_ANCHORS))
+            make_list(lst, sorted(REAL_ANCHORS))
             log = tmp / "nextest-0.log"
             make_run_log(log, wall="1923.490")
-            rc, out = self.verdict(junit, log)
+            rc, out = self.verdict(junit, log, lst)
         self.assertEqual(rc, 0, out)
         self.assertEqual(
             out.strip(),
             "anchors-verdict: run=46333666162 shard=0/1 targets=15 "
-            "pair_tests_run=15 skipped=0 flaky=0 first_try_pass=15 "
+            "pair_tests_run=15 skipped=0 ignored=0 flaky=0 first_try_pass=15 "
             "wall_seconds=1923.490 gate_rc=0 adjudicate_rc=0",
         )
 
-    def test_the_line_counts_skipped_flaky_and_first_try_separately(self) -> None:
+    def test_the_line_counts_ignored_skipped_flaky_and_first_try_separately(self) -> None:
+        # B1: the designed #[ignore] skip counts as `ignored`, not as a
+        # run and not as a real skip; a flaky PASS counts as run but not
+        # as a first-try pass; a final failure counts as run only.
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
-            junit = tmp / "junit.xml"
-            make_junit(junit, sorted(REAL_ANCHORS))
+            junit, lst = tmp / "junit.xml", tmp / "expected.json"
+            make_junit(junit, sorted(REAL_ANCHORS),
+                       ignored={"realchain_va19": ["v19sub_menu_pair"]})
             text = junit.read_text(encoding="utf-8")
             text = text.replace(
                 '<testcase name="pair_face_realchain_stclk" classname="oc-tui::realchain_stclk" time="3.2"></testcase>',
@@ -580,13 +712,38 @@ class VerdictLine(ModuleFixture):
                 '<testcase name="pair_face_realchain_va17" classname="oc-tui::realchain_va17" time="3.2"><failure type="test failure">boom</failure></testcase>',
             )
             junit.write_text(text, encoding="utf-8")
+            make_list(lst, sorted(REAL_ANCHORS),
+                      ignored={"realchain_va19": ["v19sub_menu_pair"]})
             log = tmp / "nextest-0.log"
             make_run_log(log, wall="42.5")
-            rc, out = self.verdict(junit, log)
+            rc, out = self.verdict(junit, log, lst)
         self.assertEqual(rc, 0, out)
-        self.assertIn("pair_tests_run=15 skipped=1 flaky=1 first_try_pass=12", out)
+        self.assertIn(
+            "pair_tests_run=14 skipped=1 ignored=1 flaky=1 first_try_pass=12", out
+        )
         self.assertIn("wall_seconds=42.5", out)
         self.assertIn("gate_rc=0 adjudicate_rc=0", out)
+
+    def test_the_rc_arguments_default_to_unknown(self) -> None:
+        # N5 (the ci2 amendment): --gate-rc / --adjudicate-rc omitted —
+        # the line says gate_rc=? adjudicate_rc=? (the workflow's
+        # ${...:-99} default covers the step-never-ran case).
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            junit, lst = tmp / "junit.xml", tmp / "expected.json"
+            make_junit(junit, sorted(REAL_ANCHORS))
+            make_list(lst, sorted(REAL_ANCHORS))
+            log = tmp / "nextest-0.log"
+            make_run_log(log)
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = self.mod.main([
+                    "verdict", "--root", str(self.root),
+                    "--junit", str(junit), "--log", str(log),
+                    "--expected-list", str(lst), "--run-id", "46333666162",
+                ])
+            self.assertEqual(rc, 0, err.getvalue() + out.getvalue())
+            self.assertIn("gate_rc=? adjudicate_rc=?", out.getvalue())
 
     def test_wall_seconds_survive_ansi_and_missing_logs(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -610,9 +767,11 @@ class VerdictLine(ModuleFixture):
             log = tmp / "nextest-0.log"
             make_run_log(log, wall="10.0")
             rc, out = self.verdict(Path(tmp / "no-junit.xml"), log,
-                                   ["--gate-rc", "1", "--adjudicate-rc", "3"])
+                                   extra=["--gate-rc", "1", "--adjudicate-rc", "3"])
         self.assertEqual(rc, 0, out)
-        self.assertIn("pair_tests_run=0 skipped=0 flaky=0 first_try_pass=0", out)
+        self.assertIn(
+            "pair_tests_run=0 skipped=0 ignored=0 flaky=0 first_try_pass=0", out
+        )
         self.assertIn("gate_rc=1 adjudicate_rc=3", out)
 
     def test_the_verdict_step_never_gates(self) -> None:

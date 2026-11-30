@@ -392,6 +392,34 @@ class RegistryInfrastructureExit(unittest.TestCase):
         self.assertEqual(rc, 3, out)
         self.assertIn("carries no 'entries' list", out)
 
+    def test_non_utf8_registry_bytes_exit_three(self) -> None:
+        # A1/S2 (the ci2 amendment): invalid UTF-8 bytes used to escape
+        # as a UnicodeDecodeError traceback (exit 1, an ordinary red).
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            reports = tmp / "reports"
+            reports.mkdir()
+            write_report(reports, "s", "st", [])
+            registry = tmp / "registry.json"
+            registry.write_bytes(b'{"entries": [\xff]}')
+            rc, out = run_checker(reports, registry)
+        self.assertEqual(rc, 3, out)
+        self.assertIn("registry unreadable", out)
+
+    def test_non_object_registry_json_exits_three(self) -> None:
+        # A1/S2: valid JSON that is not an object ([] — the pre-A1 form
+        # died on data.get with an AttributeError).
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            reports = tmp / "reports"
+            reports.mkdir()
+            write_report(reports, "s", "st", [])
+            registry = tmp / "registry.json"
+            registry.write_text("[]", encoding="utf-8")
+            rc, out = run_checker(reports, registry)
+        self.assertEqual(rc, 3, out)
+        self.assertIn("is not a JSON object", out)
+
     def test_missing_registry_file_exits_three(self) -> None:
         # A registry path that is not a file: the pre-existing missing
         # channel (main's is_file check) — also exit 3; the leg pins
