@@ -282,20 +282,26 @@ jobs:
           name: build-target
           path: .
 
-      # CI-07 (2026-11-25, run 45640264719): the realchain freshness guard
-      # (realchain_harness.rs:174) asserts every workspace source is older
-      # than the spawned production binary — locally that holds by build
-      # order, but the archived binary carries the BUILD job's mtime while
-      # this checkout's sources are minutes newer (the old pipeline masked
-      # this: consumers recompiled, restamping the binary). Pin exactly the
-      # files the guard reads to the epoch: causally true (the archive was
-      # built from this very commit in this run) and the guard keeps full
-      # force locally. Only this job needs it — the pty/frame consumers
-      # spawn the binary without the guard (proven green, same run).
-      - name: Age sources below the archived binary (realchain guard)
+      # CI-07 (ci4; history: 2026-11-25 run 45640264719, 2026-11-30 run
+      # 46386498383): the realchain freshness guard asserts every source
+      # it reads is older than the spawned production binary — locally
+      # that holds by build order, but the archived binary carries the
+      # BUILD job's mtime while this checkout's files are minutes newer.
+      # Age the WHOLE checkout below the archive instead of hand-keeping
+      # the guard's walked set: the walked set is the guard's business
+      # (G-775), and a hand-kept list lags by construction — run
+      # 46386498383 went red because the list still covered only the
+      # pre-rig1 source set while the guard already read the widened
+      # one. Whole-checkout aging is causally true: the archive was
+      # built from this very commit in this run, and the guard keeps
+      # full force locally. `.git` and `target` are pruned — git's own
+      # stat cache stays coherent and the archive extraction at the run
+      # step (--extract-to .) lands newer than the epoch. Only this job
+      # and the anchors job need this — the pty/frame consumers spawn
+      # the binary without the guard.
+      - name: Age the whole checkout below the archived binary (realchain guard)
         run: |
-          find crates -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -exec touch -d @0 {} +
-          touch -d @0 Cargo.toml Cargo.lock
+          find . -path ./.git -prune -o -path ./target -prune -o -type f -exec touch -d @0 {} +
 
       # Tests stage scratch sandboxes under /tmp/opencode (PIDs-unique
       # names). The dev box pre-creates it; runners do not.
@@ -471,14 +477,18 @@ jobs:
           name: build-target
           path: .
 
-      # CI-07: the archived binary carries the BUILD job's mtime while
-      # this checkout's sources are minutes newer — pin exactly the
-      # files the realchain freshness guard reads to the epoch (the
-      # test job's step, verbatim; required by ensure_fresh_binary).
-      - name: Age sources below the archived binary (realchain guard)
+      # CI-07 (ci4): the archived binary carries the BUILD job's mtime
+      # while this checkout's files are minutes newer — age the WHOLE
+      # checkout below the archive (the test job's step, same mechanism;
+      # required by ensure_fresh_binary). The guard's walked set is the
+      # guard's business (G-775) and a hand-kept list lags by
+      # construction (run 46386498383); whole-checkout aging is causally
+      # true (the archive was built from this very commit in this run).
+      # `.git` and `target` are pruned so the archive extraction at the
+      # run steps below lands newer than the epoch.
+      - name: Age the whole checkout below the archived binary (realchain guard)
         run: |
-          find crates -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -exec touch -d @0 {} +
-          touch -d @0 Cargo.toml Cargo.lock
+          find . -path ./.git -prune -o -path ./target -prune -o -type f -exec touch -d @0 {} +
 
       # The realchain sandboxes stage under /tmp/opencode (PID-unique
       # names; the lane lock lives there too).
