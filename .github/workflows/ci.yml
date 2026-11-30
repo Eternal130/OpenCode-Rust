@@ -203,7 +203,7 @@ jobs:
       - name: Run PTY integration suites (serialized + retries)
         run: cargo nextest run --archive-file nextest.tar.zst --extract-to . --extract-overwrite --workspace-remap . --profile pty -E '${{ matrix.filter }}'
         env:
-          # Job-level: CI nextest ignores profile.default.env (see test job note)
+          # Step-level: CI nextest ignores profile.default.env (see test job note)
           OPENCODE_DISABLE_BUN_DOWNLOAD: "1"
 
   test:
@@ -278,16 +278,18 @@ jobs:
         # provider_refresh_engine_boot_loop 10s→30s budget class) while
         # those entries stay open for stabilization. Deterministic
         # failures are NOT masked by retries (both tries must pass).
-        # OPENCODE_DISABLE_BUN_DOWNLOAD at job level: the CI nextest
+        # OPENCODE_DISABLE_BUN_DOWNLOAD at step level: the CI nextest
         # warns "ignoring unknown configuration key: profile.default.env"
         # (.config/nextest.toml) — the profile env table does not apply
         # on runners, so enforce it here.
         run: cargo nextest run --archive-file nextest.tar.zst --extract-to . --extract-overwrite --workspace-remap . --no-fail-fast --retries 2 -E 'not (test(mini_pty) or test(pty_boot) or test(pty_tabs) or test(pty_interactions) or test(pty_fuzz) or test(vt_hover) or test(vt_temporal) or test(pty_d3) or binary(pty_daily) or binary(pty_form) or binary(pty_permission) or binary(pty_session_panel) or binary(spec_e1_canary))'
         # Channel 9 realchain_t9 rides THIS job (its tests match no pty
         # exclusion pattern; the harness self-serializes via its
-        # cross-process lane lock and drives its own PTYs). The ref-side
-        # realchain_pair tests also ride here and SKIP (ref checkout +
-        # pinned bun absent — ref_lane_skip_reason, W4).
+        # cross-process lane lock and drives its own PTYs). The paired
+        # BATTERY targets (realchain_pair/toolloop/w13) also ride here
+        # and SKIP by ruling — the battery's coverage is the local
+        # merge gate; the fifteen paired ANCHOR targets run for real in
+        # the `anchors` job below (G-770, ref + pinned bun provisioned).
         env:
           OPENCODE_DISABLE_BUN_DOWNLOAD: "1"
 
@@ -308,10 +310,13 @@ jobs:
       # the new gate (exit 2 = unadjudicated divergence OR an
       # expected-shape violation = job red; exit 0 = EXACT reports or
       # full registry coverage). `if: always()` + the directory guard:
-      # on a runner where every realchain test skipped (or the suite
-      # died before exporting), no reports exist — that is a SKIP with
-      # the reason, never an exit-3 false red (the suite's own red
-      # already failed the job in the broken-suite case).
+      # THIS job exports realchain_t9 reports only; the paired battery
+      # targets skip here by ruling (battery coverage: the local merge
+      # gate), and a runner where every realchain test skipped (or the
+      # suite died before exporting) has no reports — that is a SKIP
+      # with the reason, never an exit-3 false red. The strict
+      # no-reports-is-red rule (no directory guard, adjudicate's own
+      # rc 3 covers it) lives in the `anchors` job.
       - name: Adjudicate realchain diff reports
         if: always()
         run: |
@@ -320,6 +325,204 @@ jobs:
             exit 0
           fi
           python3 tools/diff/realchain/adjudicate.py .test-logs/diff-reports
+
+  # G-770 (2026-11-29, lane ci1): the fifteen paired anchor targets
+  # previously ran NOWHERE in CI — the pair tests skipped for want of
+  # the ref checkout and the pinned bun (ref_lane_skip_reason), and
+  # the test job's no-reports adjudicate guard turned that into a
+  # silent exit 0. This job provisions BOTH ends for real, on the same
+  # nextest archive as the other consumers: the ref by commit-SHA
+  # tarball + bun 1.4.2 (the ref packageManager; the runtime-gates.yml
+  # pins), the port's plugin bun 1.3.10 from bunman's own pinned
+  # URL+sha256 (read from source, never duplicated). The target set is
+  # never spelled here — tools/diff/realchain/anchors_ci.py derives it
+  # from the nextest profiles (single source, gate1's profile-parity
+  # guard pins the lists). Loudness, three layers: --no-tests fail;
+  # the provisioning steps pre-flight ref_lane_skip_reason's three
+  # conditions (test -f entry, test -f preload, bun version); and the
+  # JUnit gate against vacuous passes (a skipped pair test returns in
+  # milliseconds; the real ones take tens of seconds). Adjudicate has
+  # NO directory guard here: rc 2 (unadjudicated), rc 3 (no/invalid
+  # reports) = red. SOAK (advisory) until the controller sets
+  # vars.ANCHORS_BLOCKING=true after twenty green runs, then blocking.
+  anchors:
+    name: paired anchors (${{ matrix.shard }}/${{ strategy.job-total }})
+    needs: build-archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    continue-on-error: ${{ vars.ANCHORS_BLOCKING != 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Soak: one shard runs all fifteen targets (the helper's
+        # --of 1); split into [0, 1, 2] once the JUnit timings are
+        # known (sorted[k::N] keeps a target's states in one shard —
+        # per-shard adjudication is safe).
+        shard: [0]
+    env:
+      # = release.yml's and runtime-gates.yml's PARITY_REF: the pinned
+      # v2.0.24 reference source (commit-SHA tarball, never a moving
+      # tag). The harness's T9_REF_ROOT points at the extracted tree.
+      ANCHORS_REF: e7a34f09bfd9134dfade5a8ddb843f7030bc9a69
+      # The ref's own packageManager pin (asserted by the harness's
+      # ref_stage version contract). bun 1.3.10 began hanging on the
+      # current runner generation (runtime-gates.yml:178-184).
+      ANCHORS_BUN: "1.4.2"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Reclaim runner disk (before artifact download)
+        run: |
+          set -eu
+          df -h / | tee "$RUNNER_TEMP/df-before.txt"
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghcup /usr/local/.ghcup || true
+          df -h / | tee "$RUNNER_TEMP/df-after.txt"
+
+      - name: Download build artifact (nextest archive)
+        uses: actions/download-artifact@v4
+        with:
+          name: build-target
+          path: .
+
+      # CI-07: the archived binary carries the BUILD job's mtime while
+      # this checkout's sources are minutes newer — pin exactly the
+      # files the realchain freshness guard reads to the epoch (the
+      # test job's step, verbatim; required by ensure_fresh_binary).
+      - name: Age sources below the archived binary (realchain guard)
+        run: |
+          find crates -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -exec touch -d @0 {} +
+          touch -d @0 Cargo.toml Cargo.lock
+
+      # The realchain sandboxes stage under /tmp/opencode (PID-unique
+      # names; the lane lock lives there too).
+      - name: Prepare scratch dir
+        run: mkdir -p /tmp/opencode
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.ANCHORS_BUN }}
+
+      # runtime-gates.yml's fetch shape, verbatim modulo the destination
+      # (RUNNER_TEMP, outside the repo path — the harness roots must
+      # not point into the checkout).
+      - name: Fetch the pinned v2.0.24 reference source
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 5 --retry-delay 5 --retry-all-errors \
+            -o "$RUNNER_TEMP/ref.tar.gz" "https://github.com/anomalyco/opencode/archive/${ANCHORS_REF}.tar.gz"
+          mkdir -p "$RUNNER_TEMP/opencode-ref"
+          tar -xzf "$RUNNER_TEMP/ref.tar.gz" -C "$RUNNER_TEMP/opencode-ref" --strip-components=1
+          test -f "$RUNNER_TEMP/opencode-ref/packages/cli/src/index.ts"
+          test -f "$RUNNER_TEMP/opencode-ref/bun.lock"
+
+      # ref_lane_skip_reason's three conditions, pre-flighted: the ref
+      # entry, the solid preload (bun install --frozen-lockfile), the
+      # pinned bun version. T9_REF_ROOT/T9_BUN are then EXPLICIT (the
+      # defaults — a sibling of the compile-time manifest, the main
+      # checkout's untracked tools/bin — do not exist on runners).
+      - name: Install reference deps (pinned bun, frozen lockfile)
+        run: |
+          set -euo pipefail
+          test "$(bun --version)" = "${ANCHORS_BUN}"
+          bun install --frozen-lockfile --cwd "$RUNNER_TEMP/opencode-ref"
+          test -f "$RUNNER_TEMP/opencode-ref/packages/tui/node_modules/@opentui/solid/scripts/preload.js"
+          echo "T9_REF_ROOT=$RUNNER_TEMP/opencode-ref" >> "$GITHUB_ENV"
+          echo "T9_BUN=$(command -v bun)" >> "$GITHUB_ENV"
+
+      # The PORT side's plugin bun (1.3.10) — bunman's own pin, read
+      # from source so no second list can drift: the download URL, the
+      # sha256 and the version constant. OC_PLUGIN_BUN is the
+      # resolution-order override (bunman.rs:8-9/:45) and, unlike
+      # OPENCODE_*, is NOT scrubbed from the sandbox env
+      # (realchain_harness.rs:360).
+      - name: Port bun 1.3.10 (bunman's own URL + sha256)
+        run: |
+          set -euo pipefail
+          M=crates/oc-util/src/bunman.rs
+          URL="$(grep -o 'https://github.com/oven-sh/bun/releases/download/[^"]*' "$M" | head -n1)"
+          SHA="$(grep -A4 'pub const BUN_SHA256' "$M" | grep -o '[0-9a-f]\{64\}' | head -n1)"
+          VER="$(grep -o 'BUN_VERSION: &str = "[^"]*"' "$M" | grep -o '[0-9][0-9.]*')"
+          test -n "$URL" && test -n "$SHA" && test -n "$VER"
+          mkdir -p "$RUNNER_TEMP/port-bun"
+          curl --fail --location --retry 5 --retry-delay 5 --retry-all-errors -o "$RUNNER_TEMP/port-bun/bun.zip" "$URL"
+          echo "$SHA  $RUNNER_TEMP/port-bun/bun.zip" | sha256sum -c -
+          python3 -m zipfile -e "$RUNNER_TEMP/port-bun/bun.zip" "$RUNNER_TEMP/port-bun/unz"
+          install -m755 "$RUNNER_TEMP/port-bun/unz/bun-linux-x64/bun" "$RUNNER_TEMP/port-bun/bun"
+          test "$("$RUNNER_TEMP/port-bun/bun" --version)" = "$VER"
+          echo "OC_PLUGIN_BUN=$RUNNER_TEMP/port-bun/bun" >> "$GITHUB_ENV"
+
+      - uses: taiki-e/install-action@v2
+        with:
+          # Pin to the dev-gate version (0.9.148) — same as every other
+          # consumer; older builds ignore profile settings.
+          tool: cargo-nextest@0.9.148
+
+      - name: "Anchor filter (single source: the nextest profiles) and lane width"
+        run: |
+          set -euo pipefail
+          FILTER="$(python3 tools/diff/realchain/anchors_ci.py filter --shard ${{ matrix.shard }} --of ${{ strategy.job-total }})"
+          test -n "$FILTER"
+          W=$(( $(nproc) / 2 )); [ "$W" -ge 1 ] || W=1; [ "$W" -le 2 ] || W=2
+          { echo "ANCHORS_FILTER=$FILTER"; echo "ANCHORS_WIDTH=$W"; echo "T9_LANE_SHARDS=$W"; } >> "$GITHUB_ENV"
+          echo "nproc=$(nproc) width=$W rg=$(command -v rg || echo MISSING) filter=$FILTER"
+
+      # nextest 0.9.148 has no --junit-path CLI flag: JUnit output is a
+      # per-profile config table. [profile.anchors] itself lives in
+      # .config/nextest.toml (gate1's block: test-threads = 2, NO
+      # default-filter); this TOOL config only adds the junit table —
+      # nextest deep-merges config sources (tool < workspace), so the
+      # profile keeps the workspace's settings and gains the report.
+      # The XML lands at target/nextest/anchors/junit.xml; the gate
+      # step reads it there.
+      - name: Write the JUnit tool config
+        run: |
+          cat > "$RUNNER_TEMP/anchors-junit.toml" <<'EOF'
+          [profile.anchors.junit]
+          path = "junit.xml"
+          report-skipped = "all"
+          EOF
+
+      - name: Run the paired anchors (archive run, profile anchors)
+        shell: bash
+        run: |
+          cargo nextest run --archive-file nextest.tar.zst --extract-to . --extract-overwrite --workspace-remap . \
+            --profile anchors --tool-config-file ci1-anchors:"$RUNNER_TEMP/anchors-junit.toml" \
+            --test-threads "$ANCHORS_WIDTH" --no-fail-fast --no-tests fail \
+            -E "$ANCHORS_FILTER" 2>&1 | tee "$RUNNER_TEMP/nextest-${{ matrix.shard }}.log"
+        env:
+          T9_REF_ROOT: ${{ env.T9_REF_ROOT }}
+          T9_BUN: ${{ env.T9_BUN }}
+          OC_PLUGIN_BUN: ${{ env.OC_PLUGIN_BUN }}
+          # Threads = shard count: 2 rigs x 2 ends saturate the quota
+          # without starvation (nextest.toml:122-126); T9_LANE_SHARDS
+          # = W keeps one lane lock per concurrent rig.
+          T9_LANE_SHARDS: ${{ env.T9_LANE_SHARDS }}
+          OPENCODE_DISABLE_BUN_DOWNLOAD: "1"
+
+      - name: "Gate: every anchor target RAN (no vacuous pass)"
+        if: always()
+        run: python3 tools/diff/realchain/anchors_ci.py gate --junit target/nextest/anchors/junit.xml --shard ${{ matrix.shard }} --of ${{ strategy.job-total }} --min-seconds 2 --min-pair-tests 49
+
+      # No directory guard (unlike the test job): rc 2 = unadjudicated
+      # divergence or an expected-shape violation, rc 3 = missing dir /
+      # no *.json reports / invalid report — the vacuous run cannot
+      # pass silently. Never --update-last-observed.
+      - name: Adjudicate the anchors' diff reports (rc 2 / rc 3 / no reports = red)
+        if: always()
+        run: python3 tools/diff/realchain/adjudicate.py .test-logs/diff-reports
+
+      - name: Upload anchors evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: anchors-evidence-${{ matrix.shard }}
+          path: |
+            .test-logs/diff-reports/
+            target/nextest/anchors/junit.xml
+            ${{ runner.temp }}/nextest-${{ matrix.shard }}.log
+            ${{ runner.temp }}/df-*.txt
+          retention-days: 7
+          if-no-files-found: warn
 
   # Frame-budget runs RELEASE (the product profile; debug numbers are
   # informational only). Runs from the release archive — no compilation.

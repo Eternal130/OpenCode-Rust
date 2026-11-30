@@ -396,11 +396,13 @@ tests — never from real user traffic).
   Requirements beyond the above: the ref checkout (default
   the pinned ref source, override `T9_REF_ROOT`) and the pinned bun
   1.4.2 (default the main checkout's untracked
-  `tools/bin/bun-1.4.2`, override `T9_BUN`). When either is absent —
-  the per-push CI, for one — every pair test **skips** with the reason
-  (`ref_lane_skip_reason`), never reds. The historical mask
-  retirement tripwires (G-433..G-437) were retired by the W12 ruling —
-  the registry now owns every shape.
+  `tools/bin/bun-1.4.2`, override `T9_BUN`). When either is absent
+  every pair test skips with the reason (`ref_lane_skip_reason`);
+  CI's `anchors` job (G-770) provisions both, so the 15 anchor
+  targets run there for real (the battery targets still skip in
+  the `test` job — battery coverage stays the local merge gate).
+  The historical mask retirement tripwires (G-433..G-437) were
+  retired by the W12 ruling — the registry now owns every shape.
 - **W8 CI lane (manual dispatch = optional pre-release deep run)** —
   the workflow `.github/workflows/realchain-diff.yml`
   (`workflow_dispatch`) runs the FULL battery (T9 + pair + toolloop)
@@ -415,8 +417,14 @@ tests — never from real user traffic).
   SYNTHETIC corpus with zero secrets). A named bundle REQUIRES the
   `CORPUS_AGE_KEY` secret (missing secret = red); result dumps
   (grids, gateway logs, misses) are age-encrypted to
-  `CORPUS_AGE_PUBKEY` before artifact upload. Corpus pipeline:
-  `tools/diff/realchain/corpus_age.sh` + `corpus/README-CI.md`.
+  `CORPUS_AGE_PUBKEY` before artifact upload. Per-push: the 15
+  paired anchors run in ci.yml's `anchors` job (G-770 — ref by
+  commit-SHA tarball + bun 1.4.2 + the port bun from bunman's pin;
+  `--profile anchors` off the nextest archive, a JUnit gate against
+  vacuous passes, adjudicate rc 2/rc 3/no-reports = red, evidence
+  uploaded); this workflow remains the manual full battery. Corpus
+  pipeline: `tools/diff/realchain/corpus_age.sh` +
+  `corpus/README-CI.md`.
 - **W5 timing fidelity (pace modes)** — the gateway takes
   `--pace instant|frames|synthetic[:seed=N][:ttft=MS][:tps=T]`:
 
@@ -508,11 +516,20 @@ The repo ships two workflows:
 
 - **`.github/workflows/ci.yml`** — push/PR gate: `cargo fmt --check`,
   `cargo clippy --workspace --all-targets -D warnings --locked`, and the
-  full `cargo nextest run --workspace` suite (2191 tests) on
-  `ubuntu-latest`. One CI-only environment step: `mkdir -p /tmp/opencode`
-  (the scratch root tests stage their PID-unique sandboxes under; the dev
-  box pre-creates it, runners do not). Toolchain pinned via
-  `rust-toolchain.toml` (1.99.0 = the version every gate ran on).
+  full `cargo nextest run` suite off the single nextest archive (one
+  compile, zero-compilation consumers) on `ubuntu-latest` — the `test`
+  job (retries 2, PTY families sharded to `pty-integration`, the e1
+  canary solo) plus the `anchors` job (G-770): the 15 paired anchor
+  targets run for real per push — ref by commit-SHA tarball + bun 1.4.2
+  + the port bun from bunman's own pin, `--profile anchors` with the
+  target set derived from the nextest profiles, a JUnit gate against
+  vacuous passes, adjudicate rc 2/rc 3/no-reports = red, evidence
+  uploaded; advisory (`continue-on-error`) until the controller sets
+  `vars.ANCHORS_BLOCKING=true`. One CI-only environment step:
+  `mkdir -p /tmp/opencode` (the scratch root tests stage their
+  PID-unique sandboxes under; the dev box pre-creates it, runners do
+  not). Toolchain pinned via `rust-toolchain.toml` (1.99.0 = the
+  version every gate ran on).
 - **`.github/workflows/release.yml`** — tag-triggered (`v*`):
   `web-assets` builds the embedded UI archive (unchanged, R-04), then a
   **platform matrix `build` job** (R-11) builds

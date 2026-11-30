@@ -1527,12 +1527,18 @@ pub fn ref_lane_skip_reason() -> Option<String> {
 
 /// Everything the ref lane needs in the sandbox.
 ///
-/// CI semantics (W4): when the ref checkout or the pinned bun runtime
-/// are absent — the pair lane's environment dependencies, which CI does
-/// not provision — every pair test SKIPs through [`ref_lane_skip_reason`]
-/// (a skip with the reason, never a red). On machines that DO carry the
-/// lane (`T9_REF_ROOT` default the pinned ref-source sibling, `T9_BUN` default the
-/// main checkout's `tools/bin/bun-1.4.2`), the tests run directly; a
+/// CI semantics (W4, updated by G-770/ci1): when the ref checkout or
+/// the pinned bun runtime are absent — the pair lane's environment
+/// dependencies — every pair test SKIPs through [`ref_lane_skip_reason`]
+/// (a skip with the reason, never a red). CI's `anchors` job
+/// provisions both (`T9_REF_ROOT`/`T9_BUN` explicit, pre-flighted by
+/// its provisioning steps — exactly this function's three
+/// conditions), so the fifteen paired anchor targets run there for
+/// real; the battery targets and every other CI job keep the skip by
+/// design (the battery's coverage ruling is the local merge gate). On
+/// machines that DO carry the lane (`T9_REF_ROOT` default the pinned
+/// ref-source sibling, `T9_BUN` default the main checkout's
+/// `tools/bin/bun-1.4.2`), the tests run directly; a
 /// present-but-wrong bun version still fails (a contract, not an
 /// availability gap).
 pub struct RefStage {
@@ -1544,6 +1550,30 @@ pub struct RefStage {
     /// The ref sandbox project (cwd for every ref child; carries the
     /// `bunfig.toml` preload).
     pub project: PathBuf,
+}
+
+/// Host-rg probe candidates, in precedence order (G-770, lane ci1):
+/// the three opencode bin caches first — the dev-box shape, staging
+/// byte-identical to the pre-ci1 probe — then every `rg` on the host
+/// PATH. GitHub runners ship ripgrep on PATH and carry none of the
+/// `/root` caches, so without the PATH scan the ref side of CI's
+/// anchors job would stage no rg and `realchain_va17`'s V17F
+/// assertion (the staged binary the @-file search needs) would go
+/// deterministically RED.
+#[must_use]
+fn host_rg_probe_candidates(path_env: Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = [
+        Path::new("/root/.local/share/opencode/bin/rg"),
+        Path::new("/root/.cache/opencode/bin/rg"),
+        Path::new("/root/.cache/opencode-rust/bin/rg"),
+    ]
+    .into_iter()
+    .map(Path::to_path_buf)
+    .collect();
+    if let Some(path) = path_env {
+        candidates.extend(std::env::split_paths(&path).map(|dir| dir.join("rg")));
+    }
+    candidates
 }
 
 /// Verify the ref tree + runtime contract, then stage the runtime copy
@@ -1592,17 +1622,14 @@ pub fn ref_stage(sandbox: &Sandbox) -> RefStage {
     // bun (this dir is FIRST on the ref PATH). Idempotent (staged rg
     // survives re-stages); a fully-missing probe is NON-fatal here —
     // the scenarios that need the search assert the staged binary
-    // themselves.
+    // themselves. G-770 (ci1): the probe falls through to the host
+    // PATH after the three caches (runners have ripgrep there).
     let staged_rg = bin_dir.join("rg");
     if !staged_rg.exists() {
         let mut staged = false;
-        for host_rg in [
-            "/root/.local/share/opencode/bin/rg".as_ref(),
-            std::path::Path::new("/root/.cache/opencode/bin/rg"),
-            std::path::Path::new("/root/.cache/opencode-rust/bin/rg"),
-        ] {
+        for host_rg in host_rg_probe_candidates(std::env::var_os("PATH")) {
             if host_rg.is_file() {
-                std::fs::copy(host_rg, &staged_rg).unwrap_or_else(|e| panic!("stage rg: {e}"));
+                std::fs::copy(&host_rg, &staged_rg).unwrap_or_else(|e| panic!("stage rg: {e}"));
                 set_exec_bit(&staged_rg);
                 staged = true;
                 break;
@@ -1610,7 +1637,7 @@ pub fn ref_stage(sandbox: &Sandbox) -> RefStage {
         }
         if !staged {
             eprintln!(
-                "ref_stage: no host rg found (searched the opencode bin caches) — \
+                "ref_stage: no host rg found (searched the opencode bin caches and PATH) — \
                  @-file search scenarios will fail their staged-rg assertions"
             );
         }
@@ -3346,6 +3373,28 @@ mod g599_hr599_unit_tests {
         let name = second.file_name().unwrap().to_string_lossy().into_owned();
         let pid = std::process::id();
         assert!(name.contains(&format!("-{pid}-")), "the log stamp must embed the pid ({name})");
+    }
+
+    /// G-770 (ci1) — the ref-side rg probe is RUNNER-READY: the three
+    /// opencode bin caches keep precedence (the dev-box staging stays
+    /// byte-identical to the pre-ci1 probe), then one `rg` per host
+    /// PATH entry. GitHub runners ship ripgrep on PATH and carry none
+    /// of the `/root` caches — without the PATH scan CI's anchors job
+    /// would stage no rg and `realchain_va17`'s V17F assertion would
+    /// go deterministically red.
+    #[test]
+    fn g770_rg_probe_falls_through_to_the_host_path() {
+        let candidates =
+            host_rg_probe_candidates(Some(std::ffi::OsString::from("/nope:/tmp/absent-dir")));
+        // The three caches come first, in the registered order.
+        assert_eq!(candidates[0], Path::new("/root/.local/share/opencode/bin/rg"));
+        assert_eq!(candidates[1], Path::new("/root/.cache/opencode/bin/rg"));
+        assert_eq!(candidates[2], Path::new("/root/.cache/opencode-rust/bin/rg"));
+        // Then one rg per PATH entry, in PATH order.
+        assert_eq!(candidates[3], Path::new("/nope/rg"));
+        assert_eq!(candidates[4], Path::new("/tmp/absent-dir/rg"));
+        // No PATH: the three caches alone.
+        assert_eq!(host_rg_probe_candidates(None), candidates[..3].to_vec());
     }
 
     /// G-743 (locl1) — the TAIL-LESS mid-tag ellipsis is a PRODUCT
