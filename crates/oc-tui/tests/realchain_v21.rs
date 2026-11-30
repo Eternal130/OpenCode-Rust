@@ -765,7 +765,5 @@ fn v21_tabs_model_pair() {
 /// toast's message row, or the historical "(probe line absent)" shape
 /// when the toast never rendered.
 fn tabs_probe_line(grid: &str) -> &str {
-    grid.lines()
-        .find(|line| line.contains("tabs="))
-        .unwrap_or("(probe line absent)")
+    grid.lines().find(|line| line.contains("tabs=")).unwrap_or("(probe line absent)")
 }
