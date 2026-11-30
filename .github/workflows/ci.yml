@@ -565,7 +565,8 @@ jobs:
       # split into three would have turned every shard red on arrival
       # (a shard carrying fewer than 49 pair tests was red although
       # every test ran), a test removed was a bare count, and a test
-      # added was not noticed.      - name: "Derive the expected test set from the archive (G-790)"
+      # added was not noticed.
+      - name: "Derive the expected test set from the archive (G-790)"
         run: |
           set -euo pipefail
           cargo nextest list --archive-file nextest.tar.zst --extract-to . --extract-overwrite --workspace-remap . \
