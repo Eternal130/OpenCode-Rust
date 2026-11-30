@@ -1084,6 +1084,26 @@
       "adjudicated_by": "controller",
       "adjudicated_at": "2026-11-29",
       "last_observed": "2026-11-29"
+    },
+    {
+      "id": "v22a-marquee-footer-path-ellipsis-at-runner-root",
+      "scenario_pattern": "v22a-marquee",
+      "state_pattern": "*",
+      "shape": {
+        "kind": "regex",
+        "ref_contains": [
+          "__ROOT__…/project"
+        ],
+        "rust_contains": [
+          "__ROOT__/project"
+        ]
+      },
+      "classification": "pending-fix",
+      "justification": "ADJUDICATED (controller 2026-11-30, the anchors job's first real-runner run, CI run 46333666162, job 141571498165): that run exported three v22a-marquee states (pre-hover, scroll-reset-settled, separator-in-window) unadjudicated at line 35 — ref ' __ROOT__…/project 38 (0%) ctrl+p commands' against rust ' __ROOT__/project 38 (0%) ctrl+p commands'. Both ends truncate the footer's location label with the same ported util under the same width budget (marquee 30 / home 40 — G-744, closed as not a product gap); the difference is the inputs, not the code: the runner's sandbox root is longer than the dev box's, and the ref side's rig root is three characters the longer of the two (G-766) — under that root only the ref side crosses the budget, so the ref shows its root cut to an ellipsis immediately after the __ROOT__ redaction while the port's shorter root fits whole. The local form of the same asymmetry is the sibling entry v22a-marquee-footer-path-tailless-midtag-ellipsis (the ref cut inside the root's last component); this entry matches the runner form. Not a product divergence; lane rig1's pad of the non-ref root to the ref root's length retires it together with the sibling.",
+      "g_ref": "G-766 — the paired rig's sandbox-root asymmetry (the footer location label at the truncation util's fit boundary; the budgets are equal on both ends — G-744, closed as not a product gap); lane rig1 retires this entry with the sibling v22a-marquee-footer-path-tailless-midtag-ellipsis",
+      "adjudicated_by": "controller",
+      "adjudicated_at": "2026-11-30",
+      "last_observed": "2026-11-30"
     }
   ]
 }
