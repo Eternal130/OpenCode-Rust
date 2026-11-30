@@ -135,41 +135,8 @@ pub fn ensure_fresh_binary() {
         )
     });
     let built = meta.modified().unwrap_or_else(|_| panic!("mtime of {}", bin.display()));
-    let root = worktree_root();
-    let newest_path = std::cell::RefCell::new(None);
-    let newest_time = std::cell::RefCell::new(None);
-    let consider = |path: PathBuf, mtime: std::time::SystemTime| {
-        let better = match *newest_time.borrow() {
-            Some(best) => mtime > best,
-            None => true,
-        };
-        if better {
-            *newest_path.borrow_mut() = Some(path);
-            *newest_time.borrow_mut() = Some(mtime);
-        }
-    };
-    for entry in walkdir_shallow(&root.join("crates")) {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        if path.is_dir() && name == "target" {
-            continue;
-        }
-        if path.is_file()
-            && (Path::new(&name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
-                || name == "Cargo.toml")
-        {
-            if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
-                consider(path, mtime);
-            }
-        }
-    }
-    for name in ["Cargo.toml", "Cargo.lock"] {
-        let path = root.join(name);
-        if let Ok(mtime) = path.metadata().and_then(|m| m.modified()) {
-            consider(path, mtime);
-        }
-    }
-    if let (Some(path), Some(mtime)) = (newest_path.into_inner(), newest_time.into_inner()) {
+    let root = guard_source_root();
+    if let Some((path, mtime)) = newest_walked_source(&root) {
         // 2s grace: mtime granularity + touch-vs-write skew.
         assert!(
             mtime <= built + std::time::Duration::from_secs(2),
@@ -180,6 +147,75 @@ pub fn ensure_fresh_binary() {
             bin.display()
         );
     }
+}
+
+/// G-774 — WHICH tree's sources the freshness guard walks. Extraction
+/// seam (behavior-preserving): today the guard always walks
+/// `worktree_root()` (the va10 redirect hands worktree runs the MAIN
+/// checkout's root); the G-774 fix re-points it under
+/// `CARGO_TARGET_DIR` to the tree that BUILT the binary.
+fn guard_source_root() -> PathBuf {
+    worktree_root()
+}
+
+/// The freshness rule's walked source files under `root`. Extraction
+/// seam (behavior-preserving): today's rule — every `.rs` and
+/// `Cargo.toml` under `crates/` (target/tests/benches/examples dirs
+/// skipped) plus the workspace `Cargo.toml`/`Cargo.lock`. The G-775
+/// fix widens the set (vendored crates, include targets, cargo and
+/// toolchain config).
+fn walked_source_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in walkdir_shallow(&root.join("crates")) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if path.is_dir() && name == "target" {
+            continue;
+        }
+        if path.is_file()
+            && (Path::new(&name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+                || name == "Cargo.toml")
+        {
+            files.push(path.to_path_buf());
+        }
+    }
+    for name in ["Cargo.toml", "Cargo.lock"] {
+        let path = root.join(name);
+        if path.is_file() {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// The newest walked source under `root` (the guard's comparison
+/// input). Pure — the G-775 unit leg pins the walked-set rule here.
+fn newest_walked_source(root: &Path) -> Option<(PathBuf, std::time::SystemTime)> {
+    let mut newest: Option<(PathBuf, std::time::SystemTime)> = None;
+    for path in walked_source_files(root) {
+        if let Ok(mtime) = path.metadata().and_then(|m| m.modified()) {
+            let better = match &newest {
+                Some((_, best)) => mtime > *best,
+                None => true,
+            };
+            if better {
+                newest = Some((path, mtime));
+            }
+        }
+    }
+    newest
+}
+
+// G-773 — the freshness-guard hook: a test replaces the guard with a
+// counter to pin that EVERY production-binary spawn path passes it
+// (the real guard runs on one spawn path today). `None` — the
+// default — keeps the real check in charge.
+static FRESHNESS_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+
+/// Install a test hook in place of the real freshness guard
+/// (G-773's unit leg counts production-binary spawn paths).
+pub fn set_freshness_hook(hook: Option<fn()>) {
+    *FRESHNESS_HOOK.lock().expect("freshness hook lock") = hook;
 }
 
 /// Minimal directory walker (no external deps): yields every file under
@@ -3667,5 +3703,307 @@ mod g599_hr599_unit_tests {
             outcome.returned_on, "never-painted",
             "a never-painted end is a capture failure, not a face"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rig1 (G-766, G-773, G-774, G-775, G-798, G-799) — the lane's
+// PROVE-FIRST unit legs. Like the g599 module above they live HERE
+// (the harness file is in the lane's write scope; the riders file is
+// not) and stay as pure as the pinned face allows.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod rig1_unit_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Remove a sandbox root even when the leg below asserts.
+    struct Sweep(PathBuf);
+    impl Drop for Sweep {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Restore the default (real) freshness guard even when a leg
+    /// asserts while the counting hook is installed.
+    struct HookReset;
+    impl Drop for HookReset {
+        fn drop(&mut self) {
+            set_freshness_hook(None);
+        }
+    }
+
+    /// G-766 — the paired rig's two sandbox roots must be LENGTH
+    /// EQUAL in their last path component: the ref side's
+    /// `sandbox(&format!("{tag}ref"))` root is three characters
+    /// longer than the port side's, and the footer location label's
+    /// truncation util (equal budgets on both ends, G-744) sits at
+    /// the fit boundary — the shorter port component fits where the
+    /// ref's is cut, a false divergence (the v21b close-noactive row,
+    /// the v22a-marquee rows under a runner's longer root). The pad
+    /// must be DIGITS: a letter pad would make port rows match the
+    /// `v22a-marquee-footer-path-tailless-midtag-ellipsis` tripwire
+    /// (adjudications.json:1078, `t9w1-\d+-v22ama[a-z]*…`).
+    #[test]
+    fn g766_paired_sandbox_roots_are_length_equal() {
+        let rust = Sweep(sandbox("g766sym", 0).root);
+        let reference = Sweep(sandbox("g766symref", 0).root);
+        let rust_name = rust.0.file_name().unwrap().to_string_lossy().into_owned();
+        let ref_name = reference.0.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            rust_name.len(),
+            ref_name.len(),
+            "G-766: the two ends' sandbox roots must be length-equal (port {rust_name:?} vs ref \
+             {ref_name:?}) — the truncation util's fit boundary is a length face"
+        );
+        assert!(
+            rust_name.ends_with("000"),
+            "G-766: the port-side pad must be DIGITS ({rust_name:?}) — a letter pad would make \
+             port rows match the adjudications.json:1078 tripwire"
+        );
+        assert!(
+            ref_name.ends_with("ref"),
+            "G-766: the ref side's root keeps its `{{tag}}ref` spelling ({ref_name:?})"
+        );
+    }
+
+    /// G-773 — every production-binary spawn path passes the
+    /// freshness guard. With the guard replaced by a counting hook:
+    /// `service_stop` (a direct production spawn), the supervisor
+    /// script's `OC_BIN` arm (the deferred production spawn — the
+    /// guard runs at ARM time, the supervisor execs long after this
+    /// process is gone) and `service_start_with_env` (the managed
+    /// daemon boot, only when the binary exists — it is a real
+    /// production spawn).
+    static HOOK_HITS: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn g773_production_spawns_reach_the_freshness_guard() {
+        let sb = sandbox("g773", 0);
+        let _sweep = Sweep(sb.root.clone());
+        let _reset = HookReset;
+        set_freshness_hook(Some(|| {
+            HOOK_HITS.fetch_add(1, Ordering::SeqCst);
+        }));
+        HOOK_HITS.store(0, Ordering::SeqCst);
+        // (a) service_stop — the direct production-binary spawn.
+        service_stop(&sb);
+        assert_eq!(
+            HOOK_HITS.load(Ordering::SeqCst),
+            1,
+            "G-773: service_stop's production-binary spawn must pass the freshness guard"
+        );
+        // (b) the supervisor script's OC_BIN — the arm-time guard for
+        // the deferred production spawn.
+        spawn_daemon_supervisor(&sb);
+        assert_eq!(
+            HOOK_HITS.load(Ordering::SeqCst),
+            2,
+            "G-773: the supervisor script's OC_BIN must pass the freshness guard at arm time"
+        );
+        // (c) service_start_with_env — the managed-daemon boot (only
+        // when the binary exists: it is a REAL production spawn; with
+        // the binary absent the leg would panic inside the spawn, not
+        // the guard).
+        if opencode_bin_pub().is_file() {
+            let server = service_start_with_env(&sb, &[]);
+            let _ = server.url;
+            assert_eq!(
+                HOOK_HITS.load(Ordering::SeqCst),
+                3,
+                "G-773: service_start_with_env's production spawn (and its supervisor arm) must \
+                 pass the freshness guard"
+            );
+            // Daemon teardown (the pre-clean stop in every later call
+            // is another guarded spawn — not counted here).
+            service_stop(&sb);
+        } else {
+            eprintln!(
+                "G-773: production binary {} missing — the service_start_with_env leg is skipped",
+                opencode_bin_pub().display()
+            );
+        }
+    }
+
+    /// G-774 — under `CARGO_TARGET_DIR` the guard must compare the
+    /// binary with the sources of the tree that BUILT it (the
+    /// compile-time manifest root, UNREDIRECTED), not
+    /// `worktree_root()`'s redirected MAIN root: a worktree binary
+    /// older than the worktree's own last edit must NOT pass. Only
+    /// observable when the two roots differ (a worktree run); in the
+    /// main checkout the leg reports itself unobservable.
+    #[test]
+    fn g774_guard_source_root_follows_the_building_tree() {
+        let manifest_root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().to_path_buf();
+        let redirected = worktree_root();
+        if manifest_root == redirected {
+            eprintln!(
+                "G-774: manifest root == worktree_root() ({}), binding unobservable this run",
+                manifest_root.display()
+            );
+            return;
+        }
+        let saved = std::env::var_os("CARGO_TARGET_DIR");
+        std::env::set_var("CARGO_TARGET_DIR", manifest_root.join("target"));
+        let got = guard_source_root();
+        match saved {
+            Some(value) => std::env::set_var("CARGO_TARGET_DIR", value),
+            None => std::env::remove_var("CARGO_TARGET_DIR"),
+        }
+        assert_eq!(
+            got, manifest_root,
+            "G-774: with CARGO_TARGET_DIR set the guard must walk the tree that BUILT the binary \
+             ({}), not the redirected main root ({})",
+            manifest_root.display(),
+            redirected.display()
+        );
+    }
+
+    /// Set a file's mtime (the G-775 fixture needs a deterministic
+    /// newest file; no test-only crate dep — libc is already linked).
+    fn set_mtime(path: &Path, at: std::time::SystemTime) {
+        let since = at
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("mtime after the epoch");
+        let tv = libc::timeval { tv_sec: since.as_secs() as i64, tv_usec: since.subsec_micros() as i64 };
+        let times = [tv, tv];
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes().to_vec())
+            .expect("fixture path nul");
+        unsafe {
+            assert_eq!(libc::utimes(c.as_ptr(), times.as_ptr()), 0, "utimes {}", path.display());
+        }
+    }
+
+    /// G-775 — the freshness rule's walked set: a fixture tree whose
+    /// NEWEST file is an `include_str!` TARGET of a walked source
+    /// must be judged stale — the old rule (`.rs` and `Cargo.toml`
+    /// only) reads the target's newer mtime as "fresh", and a lane
+    /// whose change lives in `host.js` or a vendored crate runs a
+    /// stale binary through every gate with nothing red.
+    #[test]
+    fn g775_include_str_target_is_part_of_the_walked_set() {
+        let root = Path::new("/tmp/opencode")
+            .join(format!("t9-rig1-g775-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let crate_dir = root.join("crates/oc-fixture/src");
+        std::fs::create_dir_all(&crate_dir).expect("fixture crate dir");
+        let base = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").expect("root manifest");
+        set_mtime(&root.join("Cargo.toml"), base);
+        std::fs::write(root.join("crates/oc-fixture/Cargo.toml"), "[package]\n").expect("manifest");
+        set_mtime(&root.join("crates/oc-fixture/Cargo.toml"), base);
+        std::fs::write(
+            crate_dir.join("lib.rs"),
+            "const DATA: &str = include_str!(\"data.txt\");\n",
+        )
+        .expect("lib.rs");
+        set_mtime(&crate_dir.join("lib.rs"), base);
+        // The include_str! TARGET — the newest file of the fixture.
+        std::fs::write(crate_dir.join("data.txt"), "fixture include target\n").expect("data.txt");
+        set_mtime(&crate_dir.join("data.txt"), base + std::time::Duration::from_secs(10));
+        let (newest, _) = newest_walked_source(&root)
+            .unwrap_or_else(|| panic!("G-775: no walked source under {}", root.display()));
+        assert!(
+            newest.ends_with("data.txt"),
+            "G-775: the include_str! target must be part of the walked set (newest = {})",
+            newest.display()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// G-798 — the host-rg probe's candidate list for a PATH with an
+    /// EMPTY entry must contain no RELATIVE path: an empty entry
+    /// joins to a bare `rg`, which resolves against whatever cwd the
+    /// child happens to run in — machine- and phase-dependent, the
+    /// very nondeterminism the pin exists to remove.
+    #[test]
+    fn g798_empty_path_entry_yields_no_relative_candidate() {
+        let candidates = host_rg_probe_candidates(Some(std::ffi::OsString::from("::/usr/bin:")));
+        assert!(
+            candidates.iter().any(|candidate| candidate.ends_with("/usr/bin/rg")),
+            "G-798: the PATH entries still contribute their rg candidates ({candidates:?})"
+        );
+        for candidate in &candidates {
+            assert!(
+                candidate.is_absolute(),
+                "G-798: an empty PATH entry must yield no relative rg candidate (got {})",
+                candidate.display()
+            );
+        }
+    }
+
+    /// G-799 — both ends' child environments carry the two catalog
+    /// switches (the pinned file + fetch-off) and no inherited
+    /// `OPENCODE*` key: the port side through `command()`, the ref
+    /// side through `command_ref()`/`env_ref()`.
+    #[test]
+    fn g799_catalog_switches_reach_both_ends_and_no_inherited_key() {
+        // The pin dir override keeps the leg network-free: a fixture
+        // file with a fresh mtime (within the once-a-day refresh
+        // window) is the staged catalog.
+        let pin_dir = Path::new("/tmp/opencode")
+            .join(format!("t9-rig1-g799-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pin_dir);
+        std::fs::create_dir_all(&pin_dir).expect("catalog pin dir");
+        let catalog = pin_dir.join("api.json");
+        std::fs::write(&catalog, "{\"fixture\": true}\n").expect("fixture catalog");
+        let saved_pin = std::env::var_os("T9_MODELS_PIN_DIR");
+        std::env::set_var("T9_MODELS_PIN_DIR", &pin_dir);
+        // A canary OPENCODE* key in the TEST process env: the scrub
+        // must keep it OUT of both ends' child envs.
+        std::env::set_var("OPENCODE_RIG1_CANARY", "leak");
+        let rust = sandbox("g799rs", 0);
+        let _sweep = Sweep(rust.root.clone());
+        let stage = RefStage {
+            bun: PathBuf::from("/nonexistent/stage/bun"),
+            entry: PathBuf::from("/nonexistent/stage/entry.ts"),
+            project: rust.root.join("project"),
+        };
+        let port_cmd = rust.command(Path::new("/bin/true"));
+        let ref_cmd = rust.command_ref(&stage, Path::new("/bin/true"));
+        for (label, cmd) in [("port", port_cmd), ("ref", ref_cmd)] {
+            let env: Vec<(String, String)> = cmd
+                .get_envs()
+                .filter_map(|(key, value)| {
+                    value.map(|value| {
+                        (key.to_string_lossy().into_owned(), value.to_string_lossy().into_owned())
+                    })
+                })
+                .collect();
+            let opencode_keys: Vec<&str> =
+                env.iter().filter(|(key, _)| key.starts_with("OPENCODE")).map(|(key, _)| key.as_str()).collect();
+            assert!(
+                opencode_keys.contains(&"OPENCODE_MODELS_PATH"),
+                "G-799 ({label}): the pinned catalog file switch is missing from the child env \
+                 (OPENCODE* keys: {opencode_keys:?})"
+            );
+            assert!(
+                opencode_keys.contains(&"OPENCODE_DISABLE_MODELS_FETCH"),
+                "G-799 ({label}): the fetch-off switch is missing from the child env (OPENCODE* \
+                 keys: {opencode_keys:?})"
+            );
+            assert!(
+                !opencode_keys.contains(&"OPENCODE_RIG1_CANARY"),
+                "G-799 ({label}): an inherited OPENCODE* key leaked into the child env"
+            );
+            let path_value = env
+                .iter()
+                .find(|(key, _)| key == "OPENCODE_MODELS_PATH")
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default();
+            assert_eq!(
+                path_value,
+                catalog.display().to_string(),
+                "G-799 ({label}): both ends boot from the ONE staged catalog file"
+            );
+        }
+        std::env::remove_var("OPENCODE_RIG1_CANARY");
+        match saved_pin {
+            Some(value) => std::env::set_var("T9_MODELS_PIN_DIR", value),
+            None => std::env::remove_var("T9_MODELS_PIN_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&pin_dir);
     }
 }
