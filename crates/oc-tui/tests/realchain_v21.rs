@@ -414,43 +414,25 @@ export default {
 "#,
     ),
     // 6 — tabs-model: the bounded-projection reads (enabled/list +
-    // model.current) surface in the toast after the first exchange.
+    // model.current) surface in the toast after the first exchange
+    // opened a tab. G-786 (ord1): the read is ANCHORED to the
+    // exchange itself — the v21-toast shape (wait until the
+    // exchange's session exists, then a dwell, then read once). The
+    // pre-ord1 timer started at each end's OWN `setup`, so a slow ref
+    // boot let the exchange land after the port's read (tabs=0
+    // against the ref's tabs=1 — the port's wordmark gates on
+    // nothing its `setup` controls). The poll window is 600 x 200 ms
+    // (120 s — the toast fixture's 300 covers the normal path's
+    // worst case at exactly its edge; this fixture must also cover
+    // the G-786 prove knob's extra 30 s exchange hold). The 6000 ms
+    // dwell is sized from the measured session->tab gap (the
+    // temporary v21-tabs-measure leg, 2026-12-01: port 0 ms, ref
+    // 102/106 ms at 100 ms poll granularity, solo and under the
+    // anchors profile) and matches the file's v21-toast dwell
+    // convention; the toast text, its duration and the test's
+    // capture sequence are unchanged.
     (
         "v21-tabs-model",
-        r#"export default {
-  id: "v21.tabs.tui",
-  setup(ctx) {
-    setTimeout(() => {
-      let tabs = [];
-      try {
-        tabs = ctx.ui.tabs.list() || [];
-      } catch {}
-      let modelText = "none";
-      try {
-        const model = ctx.ui.model.current();
-        if (model) modelText = model.providerID + "/" + model.modelID;
-      } catch (error) {
-      }
-      ctx.ui.toast.show({
-        title: "v21 tabs+model",
-        message: "tabs=" + tabs.length + " model=" + modelText,
-        duration: 600000,
-      });
-    }, 9000);
-    return () => {};
-  },
-};
-"#,
-    ),
-    // 7 — MEASUREMENT, ord1, TEMPORARY (quoted in the lane report,
-    // removed before the final tree): pins each end's session->tab
-    // gap — the time from "the exchange's session is listable" (the
-    // anchor the fixed fixture waits on) to "ctx.ui.tabs.list()
-    // reports the open tab" — which the fixed fixture's dwell must
-    // cover. The toast carries the measured delta; nothing here
-    // reaches the after-exchange export.
-    (
-        "v21-tabs-measure",
         r#"export default {
   id: "v21.tabs.tui",
   async setup(ctx) {
@@ -465,38 +447,39 @@ export default {
           ? raw.data
           : [];
     };
-    const waitSessionMs = async () => {
+    const waitSession = async () => {
       for (let i = 0; i < 600; i++) {
         try {
           const target = (await listSessions()).find(
             (session) => session && typeof session.id === "string",
           );
-          if (target) return Date.now();
+          if (target) return target;
         } catch {}
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        await new Promise((resolve) => setTimeout(resolve, 200));
       }
-      return null;
+      return undefined;
     };
     (async () => {
-      const t0 = await waitSessionMs();
-      let t1 = null;
-      if (t0 !== null) {
-        for (let i = 0; i < 300; i++) {
-          try {
-            const tabs = ctx.ui.tabs.list() || [];
-            if (tabs.length >= 1) {
-              t1 = Date.now();
-              break;
-            }
-          } catch {}
-          await new Promise((resolve) => setTimeout(resolve, 100));
-        }
+      await waitSession();
+      // The dwell AFTER the session exists: the tab this read targets
+      // opens within the create round-trip on the slow end (the ref
+      // navigates optimistically, the port after the response); the
+      // measured gap is <= ~0.1 s on both ends, the 6 s dwell covers
+      // it with the v21-toast dwell's margin.
+      await new Promise((resolve) => setTimeout(resolve, 6000));
+      let tabs = [];
+      try {
+        tabs = ctx.ui.tabs.list() || [];
+      } catch {}
+      let modelText = "none";
+      try {
+        const model = ctx.ui.model.current();
+        if (model) modelText = model.providerID + "/" + model.modelID;
+      } catch (error) {
       }
-      const delta =
-        t0 === null ? "no-session" : t1 === null ? "no-tab" : String(t1 - t0);
       ctx.ui.toast.show({
         title: "v21 tabs+model",
-        message: "delta=" + delta + "ms",
+        message: "tabs=" + tabs.length + " model=" + modelText,
         duration: 600000,
       });
     })();
@@ -775,43 +758,6 @@ fn v21_tabs_model_pair() {
              targets; ref probe: {ref_probe:?} rust probe: {rust_probe:?}"
         );
     }
-    drop(rig);
-}
-
-// ===========================================================================
-// MEASUREMENT ONLY (ord1, temporary — quoted in the lane report and
-// REMOVED before the final tree): stages the `v21-tabs-measure`
-// fixture, runs one exchange, and dumps each end's screen with the
-// fixture's measured session->tab delta in the toast. Rig health
-// only (the delta toast's needle on both screens — the same
-// wait class as anchor 3); no diff-reports export, no content
-// verdicts — the measured numbers are read off the dump files.
-// ===========================================================================
-#[test]
-fn v21_tabs_measure_gap() {
-    skip_without_ref_lane!();
-    let mut rig = v21_rig("v21-tabs-measure", "v21-tabs-measure");
-    boot_both(&mut rig);
-    exchange(&mut rig);
-    let seen = rig.wait_both_screens(
-        "delta=",
-        // Generous windows, anchor-3 class: under the full-crate gate
-        // a starved guest's reload re-arms the fixture's poll late.
-        Duration::from_secs(120),
-        Duration::from_secs(120),
-    );
-    assert!(
-        seen,
-        "V21 measure rig RED: the delta toast never showed; \
-         rust screen:\n{}\nref screen:\n{}",
-        rig.rust_tui.screen_text(),
-        rig.ref_tui.screen_text()
-    );
-    settle(2);
-    let ref_grid = rig.normalize(&rig.ref_tui.screen_text());
-    let rust_grid = rig.normalize(&rig.rust_tui.screen_text());
-    dump_grid("v21-tabs-measure-ref", &ref_grid);
-    dump_grid("v21-tabs-measure-rust", &rust_grid);
     drop(rig);
 }
 
