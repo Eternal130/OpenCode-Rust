@@ -767,9 +767,8 @@ mod tests {
             ..crate::engine::EngineOptions::new(dir.path().join("data"), dir.path().join("home"))
         })
         .await;
-        let mut subscription = engine
-            .bus
-            .subscribe_types(&[crate::bus::registry::MODELS_DEV_REFRESHED]);
+        let mut subscription =
+            engine.bus.subscribe_types(&[crate::bus::registry::MODELS_DEV_REFRESHED]);
         engine.catalog_service.refresh(true).await.expect("manual refresh");
         let frame = {
             use futures::StreamExt;

@@ -249,9 +249,8 @@ async fn exec_defaults_error_protocol() {
     files.write(source.to_str().unwrap(), b"x").await.unwrap();
     let carrier = root.join("carrier.txt");
     files.write(carrier.to_str().unwrap(), b"").await.unwrap();
-    let result = files
-        .r#move(source.to_str().unwrap(), carrier.join("moved.txt").to_str().unwrap())
-        .await;
+    let result =
+        files.r#move(source.to_str().unwrap(), carrier.join("moved.txt").to_str().unwrap()).await;
     assert!(matches!(result, Err(FilesError::Failed { .. })));
     // The chmod arm pins the same `Failed` where the mode bits bite: an
     // unprivileged move into a read-only directory fails (root ignores
