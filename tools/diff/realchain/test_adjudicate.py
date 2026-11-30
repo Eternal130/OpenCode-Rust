@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""G-599 (iv)a — unit tests for the adjudication checker's `timing_only` shape.
+"""G-599 (iv)a — unit tests for the adjudication checker's `timing_only`
+shape, plus G-797 (ci2) — the registry's infrastructure exit code.
 
 The 18:49 run incident (register G-599 (iv)): the four `*-timing`
 registry entries match with `any_contains` on the timing tokens
@@ -9,6 +10,10 @@ timing token is absorbed — including a structural displacement (a ref
 narrows the family: the row matches only when `mask(ref) == mask(rust)`
 (mask = every `__[A-Z]+__` token → `__T__`, every ASCII digit run →
 `#`); the other clauses of the same shape still AND in as today.
+
+G-797 (ci2): an unreadable or malformed registry exits 3 (the
+documented infrastructure code), never 1 — `load_registry` used to
+raise SystemExit, which maps to an ordinary red.
 
 Stdlib only; run directly (`python3 tools/diff/realchain/test_adjudicate.py`).
 """
@@ -353,6 +358,54 @@ class ExpectedShapeSemantics(unittest.TestCase):
             rc, out = run_checker(reports, registry)
             self.assertEqual(rc, 0, out)
             self.assertIn("expected-shape satisfied: 1", out)
+
+
+class RegistryInfrastructureExit(unittest.TestCase):
+    """G-797 (ci2) — an unreadable registry is the documented
+    infrastructure code 3, not an ordinary red (exit 1): load_registry
+    used to raise SystemExit, which Python maps to status 1, so a
+    corrupt registry read the same as a merge red."""
+
+    def test_undecodable_registry_exits_three(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            reports = tmp / "reports"
+            reports.mkdir()
+            write_report(reports, "s", "st", [])
+            registry = tmp / "registry.json"
+            registry.write_text(
+                '{"entries": []}\n{ trailing garbage', encoding="utf-8"
+            )
+            rc, out = run_checker(reports, registry)
+        self.assertEqual(rc, 3, out)
+        self.assertIn("registry unreadable", out)
+
+    def test_registry_without_an_entries_list_exits_three(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            reports = tmp / "reports"
+            reports.mkdir()
+            write_report(reports, "s", "st", [])
+            registry = tmp / "registry.json"
+            registry.write_text('{"nope": 1}', encoding="utf-8")
+            rc, out = run_checker(reports, registry)
+        self.assertEqual(rc, 3, out)
+        self.assertIn("carries no 'entries' list", out)
+
+    def test_missing_registry_file_exits_three(self) -> None:
+        # A registry path that is not a file: the pre-existing missing
+        # channel (main's is_file check) — also exit 3; the leg pins
+        # that load_registry's own errors land on the SAME code.
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            reports = tmp / "reports"
+            reports.mkdir()
+            write_report(reports, "s", "st", [])
+            registry = tmp / "registry-is-a-dir.json"
+            registry.mkdir()
+            rc, out = run_checker(reports, registry)
+        self.assertEqual(rc, 3, out)
+        self.assertIn("registry missing", out)
 
 
 if __name__ == "__main__":

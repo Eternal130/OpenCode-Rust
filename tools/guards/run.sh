@@ -29,6 +29,7 @@ GUARDS=(
   store_arm_liveness
   register_consistency
   nextest_profile_parity
+  ref_commit_copies
 )
 
 extra=""
