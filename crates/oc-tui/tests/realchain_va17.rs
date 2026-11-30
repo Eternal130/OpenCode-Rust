@@ -810,10 +810,7 @@ fn v17f_mention_dedup_pair() {
     // (the fetch was unavailable) is visible in ref_stage's [G-798]
     // log line and reds HERE, never silently.
     let staged_rg = stage.bun.parent().expect("bin dir").join("rg");
-    assert!(
-        staged_rg.is_file(),
-        "V17F rig: the staged rg is missing (ref_stage found no host rg)"
-    );
+    assert!(staged_rg.is_file(), "V17F rig: the staged rg is missing (ref_stage found no host rg)");
     let staged_version = rg_version(&staged_rg);
     assert!(
         staged_version.as_deref().is_some_and(realchain_harness::is_pin_version),

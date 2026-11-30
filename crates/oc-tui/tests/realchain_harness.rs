@@ -143,9 +143,9 @@ pub fn ensure_fresh_binary() {
     // guard immediately.
     static INCLUDES: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
     let includes = INCLUDES.get_or_init(|| include_targets_of(&walked_source_files(&root)));
-    if let Some((path, mtime)) = newest_of(
-        walked_source_files(&root).into_iter().chain(includes.iter().cloned()),
-    ) {
+    if let Some((path, mtime)) =
+        newest_of(walked_source_files(&root).into_iter().chain(includes.iter().cloned()))
+    {
         // 2s grace: mtime granularity + touch-vs-write skew.
         assert!(
             mtime <= built + std::time::Duration::from_secs(2),
@@ -201,24 +201,23 @@ fn walked_source_files(root: &Path) -> Vec<PathBuf> {
             && (Path::new(&name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
                 || name == "Cargo.toml")
         {
-            files.push(path.to_path_buf());
+            files.push(path);
         }
     }
     for entry in walkdir_shallow(&root.join("third_party")) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
-        if path.is_dir()
-            && matches!(name.as_str(), "target" | "tests" | "benches" | "examples")
-        {
+        if path.is_dir() && matches!(name.as_str(), "target" | "tests" | "benches" | "examples") {
             continue;
         }
         if path.is_file()
             && (Path::new(&name).extension().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("rs") || ext.eq_ignore_ascii_case("c") || ext.eq_ignore_ascii_case("h")
-            })
-                || name == "Cargo.toml")
+                ext.eq_ignore_ascii_case("rs")
+                    || ext.eq_ignore_ascii_case("c")
+                    || ext.eq_ignore_ascii_case("h")
+            }) || name == "Cargo.toml")
         {
-            files.push(path.to_path_buf());
+            files.push(path);
         }
     }
     for name in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml"] {
@@ -1793,7 +1792,10 @@ fn host_rg_probe_candidates(path_env: Option<std::ffi::OsString>) -> Vec<PathBuf
 /// fallback when the pin fetch is unavailable. Pure — the unit legs
 /// pin the order and the empty-entry rule.
 #[must_use]
-fn rg_staging_candidates(pinned: Option<&Path>, path_env: Option<std::ffi::OsString>) -> Vec<PathBuf> {
+fn rg_staging_candidates(
+    pinned: Option<&Path>,
+    path_env: Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = pinned.map(Path::to_path_buf).into_iter().collect();
     candidates.extend(host_rg_probe_candidates(path_env));
     candidates
@@ -1868,19 +1870,17 @@ try:
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 "#;
-    let fetched = std::process::Command::new("python3")
-        .arg("-c")
-        .arg(script)
-        .arg(&url)
-        .arg(&dir)
-        .output();
+    let fetched =
+        std::process::Command::new("python3").arg("-c").arg(script).arg(&url).arg(&dir).output();
     match fetched {
         Ok(status) if status.status.success() => {}
         other => {
             eprintln!(
                 "[G-798] rg pin: fetch unavailable ({url}) — falling back to the host probe; \
                  stderr: {}",
-                other.map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned()).unwrap_or_default()
+                other
+                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
+                    .unwrap_or_default()
             );
             return None;
         }
@@ -1904,9 +1904,9 @@ finally:
 /// followed by the rev suffix the binary prints).
 #[must_use]
 pub fn is_pin_version(version: &str) -> bool {
-    version.strip_prefix("ripgrep 15.1.0").is_some_and(|rest| {
-        rest.is_empty() || rest.starts_with(' ')
-    })
+    version
+        .strip_prefix("ripgrep 15.1.0")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
 /// G-799 — the ONE models-dev catalog both ends boot from: a cached
@@ -1933,7 +1933,7 @@ fn stage_models_catalog() -> Option<PathBuf> {
         .and_then(|meta| meta.modified())
         .ok()
         .and_then(|mtime| mtime.elapsed().ok())
-        .is_some_and(|age| age < Duration::from_secs(24 * 60 * 60));
+        .is_some_and(|age| age < Duration::from_hours(24));
     if !fresh {
         let _ = std::fs::create_dir_all(&dir);
         let script = r#"
@@ -4247,7 +4247,8 @@ mod rig1_unit_tests {
             None => std::env::remove_var("CARGO_TARGET_DIR"),
         }
         assert_eq!(
-            got, manifest_root,
+            got,
+            manifest_root,
             "G-774: with CARGO_TARGET_DIR set the guard must walk the tree that BUILT the binary \
              ({}), not the redirected main root ({})",
             manifest_root.display(),
@@ -4258,10 +4259,11 @@ mod rig1_unit_tests {
     /// Set a file's mtime (the G-775 fixture needs a deterministic
     /// newest file; no test-only crate dep — libc is already linked).
     fn set_mtime(path: &Path, at: std::time::SystemTime) {
-        let since = at
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("mtime after the epoch");
-        let tv = libc::timeval { tv_sec: since.as_secs() as i64, tv_usec: since.subsec_micros() as i64 };
+        let since = at.duration_since(std::time::UNIX_EPOCH).expect("mtime after the epoch");
+        let tv = libc::timeval {
+            tv_sec: since.as_secs().cast_signed(),
+            tv_usec: i64::from(since.subsec_micros()),
+        };
         let times = [tv, tv];
         let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes().to_vec())
             .expect("fixture path nul");
@@ -4278,8 +4280,7 @@ mod rig1_unit_tests {
     /// stale binary through every gate with nothing red.
     #[test]
     fn g775_include_str_target_is_part_of_the_walked_set() {
-        let root = Path::new("/tmp/opencode")
-            .join(format!("t9-rig1-g775-{}", std::process::id()));
+        let root = Path::new("/tmp/opencode").join(format!("t9-rig1-g775-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let crate_dir = root.join("crates/oc-fixture/src");
         std::fs::create_dir_all(&crate_dir).expect("fixture crate dir");
@@ -4361,8 +4362,8 @@ mod rig1_unit_tests {
         // The pin dir override keeps the leg network-free: a fixture
         // file with a fresh mtime (within the once-a-day refresh
         // window) is the staged catalog.
-        let pin_dir = Path::new("/tmp/opencode")
-            .join(format!("t9-rig1-g799-{}", std::process::id()));
+        let pin_dir =
+            Path::new("/tmp/opencode").join(format!("t9-rig1-g799-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&pin_dir);
         std::fs::create_dir_all(&pin_dir).expect("catalog pin dir");
         let catalog = pin_dir.join("api.json");
@@ -4390,8 +4391,11 @@ mod rig1_unit_tests {
                     })
                 })
                 .collect();
-            let opencode_keys: Vec<&str> =
-                env.iter().filter(|(key, _)| key.starts_with("OPENCODE")).map(|(key, _)| key.as_str()).collect();
+            let opencode_keys: Vec<&str> = env
+                .iter()
+                .filter(|(key, _)| key.starts_with("OPENCODE"))
+                .map(|(key, _)| key.as_str())
+                .collect();
             assert!(
                 opencode_keys.contains(&"OPENCODE_MODELS_PATH"),
                 "G-799 ({label}): the pinned catalog file switch is missing from the child env \
