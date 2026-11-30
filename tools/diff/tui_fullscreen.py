@@ -76,6 +76,15 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent.parent
+# Pinned ref source: $OC_REF_ROOT override, else the `opencode-ref`
+# sibling of this repository (lane worktrees resolve via the main checkout).
+# (786fe09b (2026-11-22) replaced Path("./ref") with this block's
+# siblings everywhere; THIS file got only the Path() wrap below and
+# no definition — importing the module raised NameError. ci2 A1/S3a.)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if _REPO_ROOT.parent.name == ".worktrees":
+    _REPO_ROOT = _REPO_ROOT.parent.parent
+REF_DEFAULT = os.environ.get("OC_REF_ROOT", str(_REPO_ROOT.parent / "opencode-ref"))
 REF_DEFAULT = Path(REF_DEFAULT)
 STAGE = Path("/tmp/opencode/diff-tuifull")
 LOG_DIR = Path("/tmp/opencode/logs")

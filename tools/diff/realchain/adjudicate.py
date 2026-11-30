@@ -45,14 +45,28 @@ DEFAULT_REGISTRY = Path(__file__).with_name("adjudications.json")
 DEFAULT_STALE_DAYS = 30
 
 
+class RegistryError(Exception):
+    """The registry is unreadable or malformed — the documented
+    infrastructure code (exit 3), never an ordinary red. G-797 (ci2):
+    load_registry used to raise SystemExit here, which Python maps to
+    exit status 1 — a corrupt registry read the same as a merge red."""
+
+
 def load_registry(path: Path) -> list[dict]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"adjudicate: registry unreadable ({path}): {exc}") from exc
+    except (OSError, ValueError) as exc:
+        # ValueError covers json.JSONDecodeError AND UnicodeDecodeError
+        # (invalid UTF-8 bytes — the pre-A1 form let the latter escape
+        # as a traceback and exit 1, an ordinary red).
+        raise RegistryError(f"registry unreadable ({path}): {exc}") from exc
+    if not isinstance(data, dict):
+        # valid JSON that is not an object ([] / null): the pre-A1 form
+        # died on data.get with an AttributeError traceback.
+        raise RegistryError(f"registry {path} is not a JSON object")
     entries = data.get("entries")
     if not isinstance(entries, list):
-        raise SystemExit(f"adjudicate: registry {path} carries no 'entries' list")
+        raise RegistryError(f"registry {path} carries no 'entries' list")
     # Most-specific-first: longer scenario_pattern wins, then registry order.
     entries.sort(key=lambda e: -len(e.get("scenario_pattern", "")))
     return entries
@@ -148,7 +162,14 @@ def main() -> int:
         print(f"adjudicate: registry missing: {args.registry}", file=sys.stderr)
         return 3
 
-    entries = load_registry(args.registry)
+    # G-797 (ci2): an unreadable/undecodable registry is infrastructure
+    # — the documented exit 3, not an ordinary red (SystemExit mapped
+    # it to 1 before).
+    try:
+        entries = load_registry(args.registry)
+    except RegistryError as error:
+        print(f"adjudicate: {error}", file=sys.stderr)
+        return 3
     report_paths = sorted(args.reports_dir.glob("*.json"))
     if not report_paths:
         print(f"adjudicate: no *.json reports under {args.reports_dir}", file=sys.stderr)

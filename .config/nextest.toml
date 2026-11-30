@@ -126,16 +126,6 @@ retries = 2
 test-threads = 1
 default-filter = 'not(binary(realchain_va17) or binary(realchain_va18) or binary(realchain_va19) or binary(realchain_va20) or binary(realchain_v21) or binary(realchain_v21b) or binary(realchain_v21c) or binary(realchain_v21d) or binary(realchain_v21e) or binary(realchain_v21f) or binary(realchain_v21g) or binary(realchain_v22a) or binary(realchain_v21h) or binary(realchain_stw11) or binary(realchain_stclk))'
 
-# 合并门 profile（2026-11-26 owner 裁定：锚族移交 CI）——
-# 三 crate 合并门不再重放成对锚族：每波修锚同 lane 只增不减，门 21m→31m 的
-# 增量全是锚自时间（va21d 门 1861s 里锚族 ~87%；lane 终局门已在 worktree
-# 跑过全部锚并导出 EXACT）。锚回归由 push 后 CI 的 anchors job 覆盖
-# （G-770，lane ci1：配 ref 检出 + bun 1.4.2 成对真跑，nextest archive
-# 零编译、--profile anchors + JUnit 空转门 + 裁决册 adjudicate rc=0；
-# job 名 anchors，非 test job）。门保留：常规全量 + realchain 电池五目标
-# （t9/pair/toolloop/w13/g454，T9_LANE_SHARDS 分片）+ harness。
-# SOP：每波新锚 target 合并时，把 binary(realchain_v<new>) 追加进枚举——
-# 漏加的后果=门多跑一族（变慢但不漏检），永不误跳过电池。
 [profile.anchors]
 # 2026-11-27 (controller, the rig-parallelism curve): realchain rigs are
 # CPU-sensitive — at 4 test-threads the multi-rig dual-end processes
@@ -160,5 +150,18 @@ test-threads = 2
 # FAILED stress validation — under sustained contention the TUI and PTY
 # reader threads are starved per-thread, which a cheap witness thread
 # cannot see (3/3 stress rounds still first-try red) — do not retry it.
+# 合并门 profile（2026-11-26 owner 裁定：锚族移交 CI）——
+# 三 crate 合并门不再重放成对锚族：每波修锚同 lane 只增不减，门 21m→31m 的
+# 增量全是锚自时间（va21d 门 1861s 里锚族 ~87%；lane 终局门已在 worktree
+# 跑过全部锚并导出 EXACT）。锚回归由 push 后 CI 的 anchors job 覆盖
+# （G-770，lane ci1：配 ref 检出 + bun 1.4.2 成对真跑，nextest archive
+# 零编译、--profile anchors + JUnit 空转门 + 裁决册 adjudicate rc=0；
+# job 名 anchors，非 test job；该 job 今天是 advisory——continue-on-error，
+# soak 达标（G-789 的 verdict 行计数）后设 vars.ANCHORS_BLOCKING=true
+# 才转阻塞，此前它红不挡合并——同款注记见 AGENTS.md 的 CI 行与
+# tools/RELEASE.md）。门保留：常规全量 + realchain 电池五目标
+# （t9/pair/toolloop/w13/g454，T9_LANE_SHARDS 分片）+ harness。
+# SOP：每波新锚 target 合并时，把 binary(realchain_v<new>) 追加进枚举——
+# 漏加的后果=门多跑一族（变慢但不漏检），永不误跳过电池。
 [profile.merge]
 default-filter = 'not(binary(realchain_va17) or binary(realchain_va18) or binary(realchain_va19) or binary(realchain_va20) or binary(realchain_v21) or binary(realchain_v21b) or binary(realchain_v21c) or binary(realchain_v21d) or binary(realchain_v21e) or binary(realchain_v21f) or binary(realchain_v21g) or binary(realchain_v22a) or binary(realchain_v21h) or binary(realchain_stw11) or binary(realchain_stclk) or binary(spec_e1_canary))'

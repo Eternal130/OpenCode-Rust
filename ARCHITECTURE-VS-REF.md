@@ -34,7 +34,7 @@ One-line overview: the reference is a bun monorepo (`packages/*`, TS); the port 
 5. **Client SDK**: ref hand-writes its sdk → the port generates oc-client via `tools/openapi-gen` from the pinned openapi.json (wire shapes guaranteed by a single source of truth).
 6. **PTY**: oc-pty is a standalone daemon (Unix-socket transport; the historical design doc left the tree — full copies in the out-of-repo archive); override-path owner hardening and the sha256-pinning exemption are documented trade-offs (G-240).
 7. **Vendored**: `third_party/` holds ACP×2 (agent-client-protocol / -schema, with serde-delta patches), tree-sitter grammars×4 (kotlin/toml/vim/vue), and oc-uqr — upstream-pinned, patches evidenced.
-8. **Verification system**: ref vitest/bun-test → nextest four-tier gates (standing gate → diff → merge gate → serialized pty) + 12 guards (`tools/guards/run.sh`) + parity 334 golden frames + the realchain four-target battery with the controller adjudication registry (`tools/diff/realchain/adjudications.json` + `adjudicate.py`). See `AGENTS.md`.
+8. **Verification system**: ref vitest/bun-test → nextest four-tier gates (standing gate → diff → merge gate → serialized pty) + 15 guards (`tools/guards/run.sh`) + parity 334 golden frames + the realchain four-target battery with the controller adjudication registry (`tools/diff/realchain/adjudications.json` + `adjudicate.py`). See `AGENTS.md`.
 
 ## Build and toolchain
 

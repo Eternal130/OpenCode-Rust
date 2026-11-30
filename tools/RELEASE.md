@@ -520,15 +520,32 @@ The repo ships two workflows:
   compile, zero-compilation consumers) on `ubuntu-latest` — the `test`
   job (retries 2, PTY families sharded to `pty-integration`, the e1
   canary solo) plus the `anchors` job (G-770): the 15 paired anchor
-  targets run for real per push — ref by commit-SHA tarball + bun 1.4.2
-  + the port bun from bunman's own pin, `--profile anchors` with the
-  target set derived from the nextest profiles, a JUnit gate against
-  vacuous passes, adjudicate rc 2/rc 3/no-reports = red, evidence
-  uploaded; advisory (`continue-on-error`) until the controller sets
-  `vars.ANCHORS_BLOCKING=true`. One CI-only environment step:
+  targets run for real per push — ref by commit-SHA tarball with its
+  pinned sha256 + bun 1.4.2 + the port bun from bunman's own pin,
+  `--profile anchors` with the target set derived from the nextest
+  profiles and the expected test set derived from the archive (G-790:
+  set equality, no hand-copied floor), a JUnit gate against vacuous
+  passes that names every unclean testcase (G-793), adjudicate rc
+  2/rc 3/no-reports = red, evidence uploaded (the diff reports, the
+  JUnit, the nextest log, the verdict line, the size-guarded rig
+  diagnostics); advisory (`continue-on-error`) until the controller
+  sets `vars.ANCHORS_BLOCKING=true` — the soak is counted from the
+  job's verdict lines only (G-789: one fixed-shape line per completed
+  run in the step summary and the evidence artifact — gate rc 0,
+  adjudicate rc 0 and flaky 0 make a green run). The job's environment
+  steps: every test-carrying job pre-creates the scratch root
   `mkdir -p /tmp/opencode` (the scratch root tests stage their
   PID-unique sandboxes under; the dev box pre-creates it, runners do
-  not). Toolchain pinned via `rust-toolchain.toml` (1.99.0 = the
+  not), and the anchors job additionally provisions BOTH ends on the
+  runner from `.github/workflows/ci.yml` — the reference source
+  tarball (checksum-verified, G-794), the reference bun, the port's
+  plugin bun and cargo-nextest (`.github/workflows/ci.yml`, the
+  anchors job's provisioning steps). The guards job runs the Python
+  unit tests under `tools/` — the list is derived by discovery (every
+  file defining `unittest.TestCase` with a `unittest.main()` entry,
+  minus a `cannot_run` table), plus the profile guard's
+  `--self-test` (G-791). Toolchain
+  pinned via `rust-toolchain.toml` (1.99.0 = the
   version every gate ran on).
 - **`.github/workflows/release.yml`** — tag-triggered (`v*`):
   `web-assets` builds the embedded UI archive (unchanged, R-04), then a
@@ -682,8 +699,17 @@ binary. Revert the variable immediately after the emergency.
 
 ### Bumping the pinned ref
 
-`APP_REF` lives once, in the workflow `env:` block. A bump is a
-deliberate change (it swaps the shipped UI): dispatch `web-assets`
+`APP_REF` lives once as a PIN: the workflow `env:` block — the site
+the `ref_commit_copies` guard watches, together with ci.yml's
+`ANCHORS_REF` and runtime-gates.yml's `PARITY_REF` (the three commit
+copies must move together). The same commit also appears as recipe
+text (the `git checkout <sha>` / `--ref <sha>` lines below) and as
+test constants outside the guard's scope (crates/oc-server/tests/
+app_archive_serve.rs's `const REF`, README.md's commit link), and
+realchain-diff.yml fetches the source by the `v<version>` tag (pinned
+to Cargo.toml's `[workspace.package] version` by the same guard) —
+a bump touches all of them deliberately. A bump is a deliberate
+change (it swaps the shipped UI): dispatch `web-assets`
 alone first, inspect the size line, run the local smoke below against
 the produced archive, then cut the tag.
 

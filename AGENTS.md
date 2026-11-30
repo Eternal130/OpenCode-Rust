@@ -36,7 +36,7 @@ Wrap exactly one cargo command per invocation. Verification scripts (`tools/diff
 | Workspace gate | `tools/dev-gate.sh 'cargo nextest run --workspace --locked --no-fail-fast'` | required at closure |
 | PTY family | tools/dev-gate.sh 'cargo nextest run -p oc-tui -p oc-cli --locked --no-fail-fast --profile pty' | serialized test-threads=1, the fifteen anchors excluded (their own row below), the e1 canary stays, ~25min (measured 1494.4s) |
 | Historical anchors | T9_LANE_SHARDS=4 tools/dev-gate.sh 'cargo nextest run -p oc-tui --locked --test realchain_va17 --test realchain_va18 --test realchain_va19 --test realchain_va20 --test realchain_v21 --test realchain_v21b --test realchain_v21c --test realchain_v21d --test realchain_v21e --test realchain_v21f --test realchain_v21g --test realchain_v22a --test realchain_v21h --test realchain_stw11 --test realchain_stclk --profile anchors --no-fail-fast' | ~22min (measured 1324.6s) |
-| CI paired anchors | ci.yml `anchors` job (G-770): the same fifteen run per push on real runners — ref by commit-SHA tarball + bun 1.4.2 + the port bun from bunman's pin, `--profile anchors` off the nextest archive, the target set derived from the nextest profiles by `tools/diff/realchain/anchors_ci.py`, a JUnit gate against vacuous passes, adjudicate rc 2/3/no-reports = red; advisory until `vars.ANCHORS_BLOCKING=true` | per-run |
+| CI paired anchors | ci.yml `anchors` job (G-770): the same fifteen run per push on real runners — ref by commit-SHA tarball (checksum-pinned, G-794) + bun 1.4.2 + the port bun from bunman's pin, `--profile anchors` off the nextest archive, the target set derived from the nextest profiles and the expected test set derived from the archive itself (G-790: set equality, no hand-copied floor), a JUnit gate that names every unclean testcase (G-793), adjudicate rc 2/3/no-reports = red, one verdict line per completed run (G-789 — the soak is counted from verdict lines: gate rc 0, adjudicate rc 0, flaky 0); advisory until `vars.ANCHORS_BLOCKING=true` | per-run |
 
 Nextest rule (0.9.148): a profile's `default-filter` is intersected with every command-line filter (`-E`, `--test`, test names); `--ignore-default-filter` runs what a profile excludes.
 
@@ -58,10 +58,12 @@ The tests only export differences to diff-reports/; judgment belongs to the cont
 ### 4. guards — anti-regression guards (stdlib-only Python)
 
 ```sh
-tools/guards/run.sh                          # run.sh collects 10 guards (CI mode: only new violations are red)
+tools/guards/run.sh                          # run.sh collects 15 guards (CI mode: only new violations are red)
 python3 tools/guards/acp_drift.py            # standalone guard (G-27, third_party ACP drift)
 python3 tools/guards/<name>.py               # run one
 ```
+
+The guards job of `.github/workflows/ci.yml` runs the Python unit tests under `tools/` — a DERIVED list: every file that defines `unittest.TestCase` and carries a `unittest.main()` entry (the `*_units.py` files, `test_anchors_ci.py`, `test_adjudicate.py`, `record_proxy_test.py`, `tui_fullscreen_selftest.py`) plus `nextest_profile_parity.py --self-test`; the files that cannot run in CI sit in the step's `cannot_run` table with a reason (G-791, S3b of the ci2 amendment).
 
 Coverage includes config_consumers / event_schema / command_keymap / ledger_integrity (register integrity) / process_safety and more — after touching schema/events/keybinds/ledgers, run the corresponding guard.
 

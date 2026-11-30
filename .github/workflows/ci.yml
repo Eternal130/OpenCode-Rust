@@ -33,6 +33,52 @@ jobs:
       - name: Run guards
         run: tools/guards/run.sh
 
+      # G-791 (lane ci2, 2026-11-30; S3b of the ci2 amendment): no CI
+      # job or guard run executed a single Python unit test under
+      # tools/ — the vacuous-pass gate, the adjudication checker and
+      # three guards were themselves untested in CI. The list is
+      # DERIVED, not hand-maintained: every .py under tools/ that
+      # defines a unittest.TestCase and carries a unittest.main()
+      # entry runs standalone with the stdlib runner — minus the
+      # cannot_run table inside the discovery snippet (a one-line
+      # reason each; empty today). A new unit file under tools/ joins
+      # this step when it lands. tools/guards/test_binary_origins.py
+      # (the G-28 GUARD itself — no TestCase, "NO TESTS RAN" under
+      # unittest; run.sh above already runs it) and
+      # nextest_profile_parity.py (its fixtures run via --self-test,
+      # the line below) are naturally outside the criterion. Any
+      # failure fails the job.
+      - name: Python unit tests under tools/
+        run: |
+          set -uo pipefail
+          failed=0
+          mapfile -t files < <(python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          # files that qualify for the criterion but cannot run here:
+          # "<repo-relative path>": "<one-line reason>"  (none today)
+          cannot_run = {}
+          for path in sorted(Path("tools").rglob("*.py")):
+              src = path.read_text(encoding="utf-8", errors="replace")
+              if "unittest.TestCase" not in src or "unittest.main(" not in src:
+                  continue
+              if path.as_posix() in cannot_run:
+                  print(f"cannot-run (excluded): {path.as_posix()}: "
+                        f"{cannot_run[path.as_posix()]}", file=sys.stderr)
+                  continue
+              print(path.as_posix())
+          PY
+          )
+          test "${#files[@]}" -gt 0
+          for f in "${files[@]}"; do
+            echo "=== unittest: $f"
+            PYTHONDONTWRITEBYTECODE=1 python3 "$f" || failed=1
+          done
+          echo "=== self-test: tools/guards/nextest_profile_parity.py --self-test"
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/guards/nextest_profile_parity.py --self-test || failed=1
+          echo "python unit files under tools/ (discovered): ${#files[@]} + 1 self-test = $(( ${#files[@]} + 1 )) run, failed=$failed"
+          exit "$failed"
+
       # RA-08: the generated route/validation tables must match the pinned
       # spec — fails when openapi.json is updated without regeneration
       # (or regenerated with a stale spec). Needs cargo (dev-gate is a
@@ -282,14 +328,22 @@ jobs:
         # warns "ignoring unknown configuration key: profile.default.env"
         # (.config/nextest.toml) — the profile env table does not apply
         # on runners, so enforce it here.
-        run: cargo nextest run --archive-file nextest.tar.zst --extract-to . --extract-overwrite --workspace-remap . --no-fail-fast --retries 2 -E 'not (test(mini_pty) or test(pty_boot) or test(pty_tabs) or test(pty_interactions) or test(pty_fuzz) or test(vt_hover) or test(vt_temporal) or test(pty_d3) or binary(pty_daily) or binary(pty_form) or binary(pty_permission) or binary(pty_session_panel) or binary(spec_e1_canary))'
+        # G-797 (lane ci2): the output is kept in a file — the
+        # adjudicate step below reads it to prove realchain_t9 ran
+        # when the reports directory is empty (pipefail so a nextest
+        # red is not masked by the tee).
+        run: |
+          set -eo pipefail
+          cargo nextest run --archive-file nextest.tar.zst --extract-to . --extract-overwrite --workspace-remap . --no-fail-fast --retries 2 -E 'not (test(mini_pty) or test(pty_boot) or test(pty_tabs) or test(pty_interactions) or test(pty_fuzz) or test(vt_hover) or test(vt_temporal) or test(pty_d3) or binary(pty_daily) or binary(pty_form) or binary(pty_permission) or binary(pty_session_panel) or binary(spec_e1_canary))' 2>&1 | tee "$RUNNER_TEMP/nextest-test.log"
         # Channel 9 realchain_t9 rides THIS job (its tests match no pty
         # exclusion pattern; the harness self-serializes via its
         # cross-process lane lock and drives its own PTYs). The paired
         # BATTERY targets (realchain_pair/toolloop/w13) also ride here
-        # and SKIP by ruling — the battery's coverage is the local
-        # merge gate; the fifteen paired ANCHOR targets run for real in
-        # the `anchors` job below (G-770, ref + pinned bun provisioned).
+        # and skip in CI by design today; whether they join the
+        # `anchors` job after the soak is pending the owner's ruling —
+        # until then the local merge gate is their coverage. The
+        # fifteen paired ANCHOR targets run for real in the `anchors`
+        # job below (G-770, ref + pinned bun provisioned).
         env:
           OPENCODE_DISABLE_BUN_DOWNLOAD: "1"
 
@@ -311,16 +365,30 @@ jobs:
       # expected-shape violation = job red; exit 0 = EXACT reports or
       # full registry coverage). `if: always()` + the directory guard:
       # THIS job exports realchain_t9 reports only; the paired battery
-      # targets skip here by ruling (battery coverage: the local merge
-      # gate), and a runner where every realchain test skipped (or the
-      # suite died before exporting) has no reports — that is a SKIP
-      # with the reason, never an exit-3 false red. The strict
-      # no-reports-is-red rule (no directory guard, adjudicate's own
-      # rc 3 covers it) lives in the `anchors` job.
+      # targets skip here by design today (their CI coverage is
+      # pending the owner's ruling; until then the local merge gate is
+      # their coverage), and a runner where every realchain test
+      # skipped (or the suite died before exporting) has no reports —
+      # that is a SKIP with the reason, never an exit-3 false red.
+      # G-797 (lane ci2): the one hole in that guard — realchain_t9 is
+      # THIS job's only exporter and has no ran-gate of its own, so a
+      # t9 that PASSES without exporting was a green job with nothing
+      # adjudicated: the run's log is kept and a passed t9 with an
+      # empty reports dir is RED (the battery-only case keeps the
+      # exit 0). The grep excludes the realchain_harness:: unit tests
+      # riding the same binary (N1 of the ci2 amendment) — a passing
+      # harness test must not masquerade as a passing pair test. The
+      # strict no-reports-is-red rule (no directory guard, adjudicate's
+      # own rc 3 covers it) lives in the `anchors` job.
       - name: Adjudicate realchain diff reports
         if: always()
         run: |
           if [ ! -d .test-logs/diff-reports ] || ! ls .test-logs/diff-reports/*.json >/dev/null 2>&1; then
+            log="$RUNNER_TEMP/nextest-test.log"
+            if [ -f "$log" ] && grep -a realchain_t9 "$log" | grep -av 'realchain_harness::' | grep -aq PASS; then
+              echo "adjudicate: RED — realchain_t9 PASSED (see $log) but no diff-reports were exported (G-797)"
+              exit 1
+            fi
             echo "adjudicate: no diff-reports exported (realchain tests skipped or suite failed before export) — skipping"
             exit 0
           fi
@@ -339,11 +407,18 @@ jobs:
   # from the nextest profiles (single source, gate1's profile-parity
   # guard pins the lists). Loudness, three layers: --no-tests fail;
   # the provisioning steps pre-flight ref_lane_skip_reason's three
-  # conditions (test -f entry, test -f preload, bun version); and the
+  # conditions (test -f entry, test -f preload, bun version — G-794
+  # (ci2) adds the tarball's pinned sha256 to that pre-flight); and the
   # JUnit gate against vacuous passes (a skipped pair test returns in
-  # milliseconds; the real ones take tens of seconds). Adjudicate has
-  # NO directory guard here: rc 2 (unadjudicated), rc 3 (no/invalid
-  # reports) = red. SOAK (advisory) until the controller sets
+  # milliseconds; the real ones take tens of seconds — G-790/G-793
+  # (ci2) make it a set-equality gate against the archive-derived
+  # expected list that names every unclean testcase and its reason).
+  # Adjudicate has NO directory guard here: rc 2 (unadjudicated), rc 3
+  # (no/invalid reports) = red. G-789 (ci2): every completed run ends
+  # with one verdict line of a fixed shape in the step summary and in
+  # the evidence artifact — the soak is counted from verdict lines
+  # only (a run counts when the job completed, gate rc 0, adjudicate
+  # rc 0 and flaky 0). SOAK (advisory) until the controller sets
   # vars.ANCHORS_BLOCKING=true after twenty green runs, then blocking.
   anchors:
     name: paired anchors (${{ matrix.shard }}/${{ strategy.job-total }})
@@ -357,13 +432,25 @@ jobs:
         # Soak: one shard runs all fifteen targets (the helper's
         # --of 1); split into [0, 1, 2] once the JUnit timings are
         # known (sorted[k::N] keeps a target's states in one shard —
-        # per-shard adjudication is safe).
+        # per-shard adjudication is safe). G-790 (ci2) removed the
+        # blocker: the expected test set is derived per shard from the
+        # archive, so a split shard is no longer red for carrying
+        # fewer than one shard's worth of pair tests.
         shard: [0]
     env:
       # = release.yml's and runtime-gates.yml's PARITY_REF: the pinned
       # v2.0.24 reference source (commit-SHA tarball, never a moving
       # tag). The harness's T9_REF_ROOT points at the extracted tree.
       ANCHORS_REF: e7a34f09bfd9134dfade5a8ddb843f7030bc9a69
+      # G-794 (lane ci2): the tarball's sha256, pinned BESIDE the
+      # commit and checked right after the download — a truncated or
+      # wrong tarball used to fail inside nextest as a product red,
+      # far from its cause (the two `test -f` probes are content
+      # blind). Regenerate with: curl -L <url> | sha256sum — a
+      # GitHub-side re-archive of the same commit changes the digest
+      # and the step then fails LOUDLY at provisioning (the designed
+      # failure mode: re-pin deliberately, never silently).
+      ANCHORS_REF_SHA256: a045e473e92a75956585d1957a06707e6757f3da5a3010ef0f4e679f569920de
       # The ref's own packageManager pin (asserted by the harness's
       # ref_stage version contract). bun 1.3.10 began hanging on the
       # current runner generation (runtime-gates.yml:178-184).
@@ -404,12 +491,17 @@ jobs:
 
       # runtime-gates.yml's fetch shape, verbatim modulo the destination
       # (RUNNER_TEMP, outside the repo path — the harness roots must
-      # not point into the checkout).
+      # not point into the checkout). G-794 (lane ci2): the download is
+      # now checksum-verified — the digest pin sits beside the commit
+      # above and sha256sum -c fails the step itself on a corrupted or
+      # wrong tarball (the two test -f probes only prove existence).
       - name: Fetch the pinned v2.0.24 reference source
         run: |
           set -euo pipefail
           curl --fail --location --retry 5 --retry-delay 5 --retry-all-errors \
             -o "$RUNNER_TEMP/ref.tar.gz" "https://github.com/anomalyco/opencode/archive/${ANCHORS_REF}.tar.gz"
+          sha256sum "$RUNNER_TEMP/ref.tar.gz"
+          echo "$ANCHORS_REF_SHA256  $RUNNER_TEMP/ref.tar.gz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/opencode-ref"
           tar -xzf "$RUNNER_TEMP/ref.tar.gz" -C "$RUNNER_TEMP/opencode-ref" --strip-components=1
           test -f "$RUNNER_TEMP/opencode-ref/packages/cli/src/index.ts"
@@ -420,10 +512,15 @@ jobs:
       # pinned bun version. T9_REF_ROOT/T9_BUN are then EXPLICIT (the
       # defaults — a sibling of the compile-time manifest, the main
       # checkout's untracked tools/bin — do not exist on runners).
+      # G-794 (lane ci2): setup-bun has no checksum input (measured,
+      # its action.yml carries none) — what cannot be verified is
+      # printed: the version AND the sha256 of the bun the step
+      # obtained, for the record in every run's log.
       - name: Install reference deps (pinned bun, frozen lockfile)
         run: |
           set -euo pipefail
           test "$(bun --version)" = "${ANCHORS_BUN}"
+          echo "ref bun: version $(bun --version), sha256 $(sha256sum "$(command -v bun)" | cut -d' ' -f1)"
           bun install --frozen-lockfile --cwd "$RUNNER_TEMP/opencode-ref"
           test -f "$RUNNER_TEMP/opencode-ref/packages/tui/node_modules/@opentui/solid/scripts/preload.js"
           echo "T9_REF_ROOT=$RUNNER_TEMP/opencode-ref" >> "$GITHUB_ENV"
@@ -434,7 +531,8 @@ jobs:
       # sha256 and the version constant. OC_PLUGIN_BUN is the
       # resolution-order override (bunman.rs:8-9/:45) and, unlike
       # OPENCODE_*, is NOT scrubbed from the sandbox env
-      # (realchain_harness.rs:360).
+      # (realchain_harness.rs:360). G-794 (lane ci2): the digest the
+      # step obtained is printed (sha256sum -c already verified it).
       - name: Port bun 1.3.10 (bunman's own URL + sha256)
         run: |
           set -euo pipefail
@@ -445,26 +543,57 @@ jobs:
           test -n "$URL" && test -n "$SHA" && test -n "$VER"
           mkdir -p "$RUNNER_TEMP/port-bun"
           curl --fail --location --retry 5 --retry-delay 5 --retry-all-errors -o "$RUNNER_TEMP/port-bun/bun.zip" "$URL"
+          sha256sum "$RUNNER_TEMP/port-bun/bun.zip"
           echo "$SHA  $RUNNER_TEMP/port-bun/bun.zip" | sha256sum -c -
           python3 -m zipfile -e "$RUNNER_TEMP/port-bun/bun.zip" "$RUNNER_TEMP/port-bun/unz"
           install -m755 "$RUNNER_TEMP/port-bun/unz/bun-linux-x64/bun" "$RUNNER_TEMP/port-bun/bun"
           test "$("$RUNNER_TEMP/port-bun/bun" --version)" = "$VER"
           echo "OC_PLUGIN_BUN=$RUNNER_TEMP/port-bun/bun" >> "$GITHUB_ENV"
 
+      # G-794 (lane ci2): install-action's own `checksum` input is
+      # pinned ON (its default, but explicit) — the tool's archive is
+      # verified against the checksums install-action embeds. The
+      # version and the binary's sha256 are printed for the record in
+      # the next step's log.
       - uses: taiki-e/install-action@v2
         with:
           # Pin to the dev-gate version (0.9.148) — same as every other
           # consumer; older builds ignore profile settings.
           tool: cargo-nextest@0.9.148
+          checksum: true
 
       - name: "Anchor filter (single source: the nextest profiles) and lane width"
         run: |
           set -euo pipefail
+          echo "nextest: $(cargo nextest --version | head -n1), sha256 $(sha256sum "$(command -v cargo-nextest)" | cut -d' ' -f1)"
           FILTER="$(python3 tools/diff/realchain/anchors_ci.py filter --shard ${{ matrix.shard }} --of ${{ strategy.job-total }})"
           test -n "$FILTER"
           W=$(( $(nproc) / 2 )); [ "$W" -ge 1 ] || W=1; [ "$W" -le 2 ] || W=2
           { echo "ANCHORS_FILTER=$FILTER"; echo "ANCHORS_WIDTH=$W"; echo "T9_LANE_SHARDS=$W"; } >> "$GITHUB_ENV"
           echo "nproc=$(nproc) width=$W rg=$(command -v rg || echo MISSING) filter=$FILTER"
+
+      # G-790 (lane ci2, 2026-11-30; B1 of the ci2 amendment): the
+      # expected non-harness test set is derived from the archive
+      # BEFORE the run — `cargo nextest list --message-format json`
+      # with the job's own filter and profile, its output asserted
+      # non-empty — and the gate below requires SET EQUALITY against
+      # the RUNNABLE set. The JSON carries the `ignored` flag per
+      # testcase: the plain list format DROPS `#[ignore]`d tests
+      # silently (v19sub_menu_pair), which made the JUnit's reported
+      # skip an `unexpected test` — the gate was red on every real run.
+      # The pre-ci2 gate also compared the shard's clean count with a
+      # hand-copied `49` that fits ONE shard: the planned split into
+      # three would have turned every shard red on arrival (a shard
+      # carrying fewer than 49 pair tests was red although every test
+      # ran), a test removed was a bare count, and a test added was
+      # not noticed.
+      - name: "Derive the expected test set from the archive (G-790)"
+        run: |
+          set -euo pipefail
+          cargo nextest list --archive-file nextest.tar.zst --extract-to . --extract-overwrite --workspace-remap . \
+            --profile anchors -E "$ANCHORS_FILTER" --message-format json > "$RUNNER_TEMP/expected-tests.json"
+          test -s "$RUNNER_TEMP/expected-tests.json"
+          echo "expected-tests.json: $(wc -c < "$RUNNER_TEMP/expected-tests.json") bytes (the harness unit tests ride the list; the gate filters them and splits the ignored)"
 
       # nextest 0.9.148 has no --junit-path CLI flag: JUnit output is a
       # per-profile config table. [profile.anchors] itself lives in
@@ -494,22 +623,106 @@ jobs:
           T9_BUN: ${{ env.T9_BUN }}
           OC_PLUGIN_BUN: ${{ env.OC_PLUGIN_BUN }}
           # Threads = shard count: 2 rigs x 2 ends saturate the quota
-          # without starvation (nextest.toml:122-126); T9_LANE_SHARDS
+          # without starvation (the rig-parallelism curve comment,
+          # .config/nextest.toml:130-136 — [profile.anchors]'s
+          # test-threads = 2); T9_LANE_SHARDS
           # = W keeps one lane lock per concurrent rig.
           T9_LANE_SHARDS: ${{ env.T9_LANE_SHARDS }}
           OPENCODE_DISABLE_BUN_DOWNLOAD: "1"
 
-      - name: "Gate: every anchor target RAN (no vacuous pass)"
+      # G-790/G-793 (ci2; B1 of the amendment): the gate requires set
+      # equality with the archive-derived RUNNABLE expected set (naming
+      # every expected-but-missing and every unexpected test; the list's
+      # `ignored` flag exempts the designed #[ignore]d tests — counted as
+      # ignored=N — so a real skip stays red) and lists every unclean
+      # testcase BY NAME with its reason — skipped, failure, error, under
+      # the time floor — plus per target expected minus ran. G-789: the
+      # flaky count is printed (a retry-recovered PASS stays clean; the
+      # soak rule reads it off the verdict line). The rc is captured for
+      # the verdict step.
+      - name: "Gate: every anchor test RAN and matched the derived set (no vacuous pass)"
         if: always()
-        run: python3 tools/diff/realchain/anchors_ci.py gate --junit target/nextest/anchors/junit.xml --shard ${{ matrix.shard }} --of ${{ strategy.job-total }} --min-seconds 2 --min-pair-tests 49
+        run: |
+          rc=0
+          python3 tools/diff/realchain/anchors_ci.py gate \
+            --junit target/nextest/anchors/junit.xml \
+            --expected-list "$RUNNER_TEMP/expected-tests.json" \
+            --shard ${{ matrix.shard }} --of ${{ strategy.job-total }} --min-seconds 2 || rc=$?
+          echo "ANCHORS_GATE_RC=$rc" >> "$GITHUB_ENV"
+          exit "$rc"
 
       # No directory guard (unlike the test job): rc 2 = unadjudicated
       # divergence or an expected-shape violation, rc 3 = missing dir /
       # no *.json reports / invalid report — the vacuous run cannot
-      # pass silently. Never --update-last-observed.
+      # pass silently. Never --update-last-observed. The rc is captured
+      # for the verdict step.
       - name: Adjudicate the anchors' diff reports (rc 2 / rc 3 / no reports = red)
         if: always()
-        run: python3 tools/diff/realchain/adjudicate.py .test-logs/diff-reports
+        run: |
+          rc=0
+          python3 tools/diff/realchain/adjudicate.py .test-logs/diff-reports || rc=$?
+          echo "ANCHORS_ADJUDICATE_RC=$rc" >> "$GITHUB_ENV"
+          exit "$rc"
+
+      # G-789 (lane ci2, 2026-11-30): the soak's countable criterion —
+      # ONE verdict line of a fixed shape (run id, shard of total,
+      # targets, pair tests run / skipped / ignored / flaky / first-try
+      # passes, wall seconds, gate rc, adjudicate rc), written to the
+      # step summary and to anchors-verdict.txt in the evidence
+      # artifact. SOAK RULE (the controller's, with G-789): a run
+      # counts only when the job completed, the line says gate rc 0
+      # and adjudicate rc 0, and flaky is 0 — a red, flaky or
+      # cancelled run shows a DIFFERENT line than a green one,
+      # countable without opening a log. The step never gates (the
+      # gate and the checker carry the reds) so the line exists for
+      # every completed run. The ignored split (B1) comes from the
+      # same expected list the gate read.
+      - name: "Verdict line (G-789: the soak's countable criterion)"
+        if: always()
+        run: |
+          set -euo pipefail
+          LINE="$(python3 tools/diff/realchain/anchors_ci.py verdict \
+            --junit target/nextest/anchors/junit.xml \
+            --expected-list "$RUNNER_TEMP/expected-tests.json" \
+            --log "$RUNNER_TEMP/nextest-${{ matrix.shard }}.log" \
+            --shard ${{ matrix.shard }} --of ${{ strategy.job-total }} \
+            --run-id "${{ github.run_id }}" \
+            --gate-rc "${ANCHORS_GATE_RC:-99}" --adjudicate-rc "${ANCHORS_ADJUDICATE_RC:-99}")"
+          printf '%s\n' "$LINE" | tee "$RUNNER_TEMP/anchors-verdict.txt"
+          printf '%s\n' "$LINE" >> "$GITHUB_STEP_SUMMARY"
+
+      # G-793 (lane ci2): the evidence now carries the rig's own
+      # diagnostics — the skip log, the pair dumps, the gateway logs
+      # — under a size guard: the whole .test-logs (minus diff-reports,
+      # which rides in the upload directly) when it fits, the small
+      # top-level files plus an inventory when it does not. The one
+      # line that says WHY a test skipped used to be missing from
+      # every red run's evidence.
+      - name: "Stage the rig's diagnostics for upload (size-guarded)"
+        if: always()
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/anchors-diag"
+          rm -rf "$dest"; mkdir -p "$dest/test-logs"
+          if [ -d .test-logs ]; then
+            bytes="$(du -sb .test-logs | cut -f1)"
+            echo ".test-logs on-disk size: $bytes bytes (guard: 209715200 = 200 MiB)"
+            if [ "$bytes" -le 209715200 ]; then
+              find .test-logs -mindepth 1 -maxdepth 1 ! -name diff-reports \
+                -exec cp -r {} "$dest/test-logs/" \;
+            else
+              echo "over the guard — staging only small top-level files plus an inventory"
+              find .test-logs -mindepth 1 -maxdepth 1 -type f -size -2M \
+                -exec cp {} "$dest/test-logs/" \;
+              # sed reads the whole stream (N4 of the ci2 amendment:
+              # head -100 SIGPIPEs sort under set -o pipefail)
+              du -sb .test-logs/* 2>/dev/null | sort -rn | sed -n '1,100p' \
+                > "$dest/test-logs/SIZE-GUARD-INVENTORY.txt"
+            fi
+          else
+            echo "no .test-logs on disk (the run never reached the rig)"
+          fi
+          echo "staged diagnostics: $(du -sb "$dest" | cut -f1) bytes"
 
       - name: Upload anchors evidence
         if: always()
@@ -521,6 +734,8 @@ jobs:
             target/nextest/anchors/junit.xml
             ${{ runner.temp }}/nextest-${{ matrix.shard }}.log
             ${{ runner.temp }}/df-*.txt
+            ${{ runner.temp }}/anchors-verdict.txt
+            ${{ runner.temp }}/anchors-diag/
           retention-days: 7
           if-no-files-found: warn
 
