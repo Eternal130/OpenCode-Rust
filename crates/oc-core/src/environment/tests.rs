@@ -20,6 +20,18 @@ fn temp_root(tag: &str) -> PathBuf {
     root
 }
 
+/// G-803: root ignores the unix mode bits, so a chmod-based "must fail"
+/// arm holds only for an unprivileged user; the euid check routes the
+/// arm (the uid-independent ENOTDIR arm carries the error protocol for
+/// root — a root run never skips it).
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    // geteuid(2): no preconditions, async-signal-safe.
+    #[allow(unsafe_code)]
+    let euid = unsafe { libc::geteuid() };
+    euid == 0
+}
+
 async fn sqlite_store(tag: &str) -> (Arc<SqliteProjectStore>, PathBuf) {
     let root = temp_root(tag);
     let db = crate::database::Database::open_file(root.join("opencode.db")).await.unwrap();
@@ -225,31 +237,47 @@ async fn exec_defaults_error_protocol() {
         files.read(root.to_str().unwrap(), None).await,
         Err(FilesError::WrongKind { actual: FileType::Directory, .. })
     ));
-    // 46: Failed (move with a missing parent destination that stat can't see).
-    // `mv` fails after loadMetadata succeeds on the source.
+    // 46: Failed (move whose destination parent `stat` cannot see — a
+    // regular file on the path). `mv` fails after loadMetadata succeeds
+    // on the source: the final rename fails with ENOTDIR, which `attempt`
+    // maps to Failed (local.rs:307) — a cause that holds for EVERY uid
+    // (root included: no permission bit is involved), so the error
+    // protocol is exercised in every run. The chmod 0o555 construction
+    // this case used to carry is red for root — root ignores the mode
+    // bits (G-803); it is kept below as the unprivileged arm.
     let source = root.join("src.txt");
     files.write(source.to_str().unwrap(), b"x").await.unwrap();
-    let blocked = root.join("blocked");
-    std::fs::create_dir_all(&blocked).unwrap();
-    std::fs::write(blocked.join(".gitkeep"), b"").unwrap();
-    let mut perms = std::fs::metadata(&blocked).unwrap().permissions();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        perms.set_mode(0o555);
-    }
-    std::fs::set_permissions(&blocked, perms).unwrap();
-    let result = files.r#move(source.to_str().unwrap(), blocked.to_str().unwrap()).await;
-    #[cfg(unix)]
+    let carrier = root.join("carrier.txt");
+    files.write(carrier.to_str().unwrap(), b"").await.unwrap();
+    let result = files
+        .r#move(source.to_str().unwrap(), carrier.join("moved.txt").to_str().unwrap())
+        .await;
     assert!(matches!(result, Err(FilesError::Failed { .. })));
-    #[cfg(not(unix))]
-    let _ = result;
+    // The chmod arm pins the same `Failed` where the mode bits bite: an
+    // unprivileged move into a read-only directory fails (root ignores
+    // the mode bits, so the arm is skipped for euid 0 — the ENOTDIR arm
+    // above already exercised the error protocol there).
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&blocked).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&blocked, perms).unwrap();
+        if !running_as_root() {
+            let blocked = root.join("blocked");
+            std::fs::create_dir_all(&blocked).unwrap();
+            std::fs::write(blocked.join(".gitkeep"), b"").unwrap();
+            let mut perms = std::fs::metadata(&blocked).unwrap().permissions();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                perms.set_mode(0o555);
+            }
+            std::fs::set_permissions(&blocked, perms).unwrap();
+            let result = files.r#move(source.to_str().unwrap(), blocked.to_str().unwrap()).await;
+            assert!(matches!(result, Err(FilesError::Failed { .. })));
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&blocked).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&blocked, perms).unwrap();
+            }
+        }
     }
 }
 

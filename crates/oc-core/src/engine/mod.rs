@@ -836,13 +836,30 @@ impl Engine {
                 bus.subscribe_types(&[crate::bus::registry::MODELS_DEV_REFRESHED]);
             let service = Arc::clone(&catalog_service);
             let host = Arc::clone(&integration);
+            let listener = Arc::clone(&typed);
             tokio::spawn(async move {
                 while subscription.next().await.is_some() {
                     let next = service.get();
-                    typed.refresh_catalog(Arc::clone(&next));
+                    listener.refresh_catalog(Arc::clone(&next));
                     host.reload_catalog(&next);
                 }
             });
+            // v2 plugin/models-dev.ts:69-73 — a refresh that landed between
+            // the boot snapshot (`catalog` above) and the subscription just
+            // created published `models-dev.refreshed` to nobody here: the
+            // event is ephemeral (bus/registry.rs:423), and a later loop
+            // pass neither fetches inside the TTL nor publishes an
+            // unchanged digest (refresh.rs:230-242), so a lost first event
+            // would leave the resolver on the boot snapshot for the life
+            // of the process (G-801). On a cold cache that snapshot read
+            // served the bundled catalog, so re-read the live service once
+            // now and apply it when it differs from the resolver's
+            // catalog — the ref's own catch-up shape.
+            let latest = catalog_service.get();
+            if !Arc::ptr_eq(&latest, &typed.catalog()) {
+                typed.refresh_catalog(Arc::clone(&latest));
+                integration.reload_catalog(&latest);
+            }
         }
         // The boot globals carry the engine-level ports; per-location
         // globals (built in `assemble`) swap in the location's plugin
