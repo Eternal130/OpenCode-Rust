@@ -67,8 +67,9 @@ mod realchain_harness;
 
 use realchain_harness::{
     capture_settled, default_pace, dump_grid, export_grid_diff, lane_lock, normalize_grid,
-    ref_lane_skip_reason, ref_service_stop, ref_stage, ref_tui_spawn, sandbox, service_start,
-    service_stop, worktree_dir, Gateway, LaneGuard, RefStage, Sandbox, TuiProcess, WORDMARK,
+    ref_lane_skip_reason, ref_service_stop, ref_stage, ref_tui_spawn, rg_version, sandbox,
+    service_start, service_stop, worktree_dir, Gateway, LaneGuard, RefStage, Sandbox, TuiProcess,
+    WORDMARK,
 };
 use std::path::PathBuf;
 use std::process::Command;
@@ -801,12 +802,23 @@ fn v17f_mention_dedup_pair() {
     refbox.write_ref_config(&[], "replay/claude-opus-4-7");
     let stage = ref_stage(&refbox);
     // va20 (T6): the rg staging is now PERMANENT in `ref_stage` (all
-    // lanes) — this rig only asserts the staged binary exists (the
+    // lanes) — this rig asserts the staged binary exists (the
     // @-file popup's search needs it; the "Could not search files"
-    // error face was va17 round 1's evidence).
+    // error face was va17 round 1's evidence). G-798 (rig1): the
+    // staged binary must be the reference's PIN (15.1.0,
+    // binary.ts:14) — one rg build per run for both ends; a fallback
+    // (the fetch was unavailable) is visible in ref_stage's [G-798]
+    // log line and reds HERE, never silently.
+    let staged_rg = stage.bun.parent().expect("bin dir").join("rg");
     assert!(
-        stage.bun.parent().expect("bin dir").join("rg").is_file(),
+        staged_rg.is_file(),
         "V17F rig: the staged rg is missing (ref_stage found no host rg)"
+    );
+    let staged_version = rg_version(&staged_rg);
+    assert!(
+        staged_version.as_deref().is_some_and(realchain_harness::is_pin_version),
+        "V17F rig: the staged rg must be the reference's pin 15.1.0 — got {staged_version:?}; \
+         see ref_stage's [G-798] log line for which build ran"
     );
     ref_service_stop(&refbox, &stage);
     let server = service_start(&rust);

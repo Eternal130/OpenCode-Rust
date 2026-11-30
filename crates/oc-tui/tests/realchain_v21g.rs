@@ -488,7 +488,7 @@ fn mini_rig(tag: &str, args: &[&str]) -> MiniRig {
     let stage = ref_stage(&refbox);
     ref_service_stop(&refbox, &stage);
     let server = service_start(&rust);
-    let mut rust_command = rust.command(&realchain_harness::opencode_bin_pub());
+    let mut rust_command = realchain_harness::production_command(&rust);
     rust_command.arg("mini").args(args);
     rust_command.env("PWD", rust.project.display().to_string());
     let rust_tui = TuiProcess::spawn_command(rust_command, COLS, ROWS);
@@ -673,7 +673,7 @@ fn v21g_resume_pair() {
 
     // Phase 1 — the first mini pair runs the subagent round-trip (the
     // streamed reply's chunks continue ONE row — G-540's face).
-    let mut rust_command = rust.command(&realchain_harness::opencode_bin_pub());
+    let mut rust_command = realchain_harness::production_command(&rust);
     rust_command.arg("mini");
     rust_command.env("PWD", rust.project.display().to_string());
     let mut rust_tui = TuiProcess::spawn_command(rust_command, COLS, ROWS);
@@ -713,7 +713,7 @@ fn v21g_resume_pair() {
     // the replay feed walks the transcript (the user echo from the
     // wire's `text` field — G-543; the stored model resolving —
     // G-544).
-    let mut rust_command = rust.command(&realchain_harness::opencode_bin_pub());
+    let mut rust_command = realchain_harness::production_command(&rust);
     rust_command.arg("mini").arg("--continue");
     rust_command.env("PWD", rust.project.display().to_string());
     let mut rust_tui = TuiProcess::spawn_command(rust_command, COLS, ROWS);

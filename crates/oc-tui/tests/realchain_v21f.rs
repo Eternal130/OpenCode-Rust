@@ -576,7 +576,7 @@ fn mini_rig(tag: &str, args: &[&str]) -> MiniRig {
     let stage = ref_stage(&refbox);
     ref_service_stop(&refbox, &stage);
     let server = service_start(&rust);
-    let mut rust_command = rust.command(&realchain_harness::opencode_bin_pub());
+    let mut rust_command = realchain_harness::production_command(&rust);
     rust_command.arg("mini").args(args);
     rust_command.env("PWD", rust.project.display().to_string());
     let rust_tui = TuiProcess::spawn_command(rust_command, COLS, ROWS);
@@ -768,7 +768,7 @@ fn v21f_resume_subagents_pair() {
 
     // Phase 1 — the FIRST mini pair runs the subagent round-trip
     // (turn 0's tool call spawns the child; turn 1 settles it).
-    let mut rust_command = rust.command(&realchain_harness::opencode_bin_pub());
+    let mut rust_command = realchain_harness::production_command(&rust);
     rust_command.arg("mini");
     rust_command.env("PWD", rust.project.display().to_string());
     let mut rust_tui = TuiProcess::spawn_command(rust_command, COLS, ROWS);
@@ -818,7 +818,7 @@ fn v21f_resume_subagents_pair() {
     // session; the replay feed walks the transcript (the subagent
     // tool parts admit the child; the family index fills it; the
     // closing pass settles it against the fetched active map).
-    let mut rust_command = rust.command(&realchain_harness::opencode_bin_pub());
+    let mut rust_command = realchain_harness::production_command(&rust);
     rust_command.arg("mini").arg("--continue");
     rust_command.env("PWD", rust.project.display().to_string());
     let mut rust_tui = TuiProcess::spawn_command(rust_command, COLS, ROWS);

@@ -136,7 +136,16 @@ pub fn ensure_fresh_binary() {
     });
     let built = meta.modified().unwrap_or_else(|_| panic!("mtime of {}", bin.display()));
     let root = guard_source_root();
-    if let Some((path, mtime)) = newest_walked_source(&root) {
+    // G-775: the include-target LIST is content-derived (an edit to a
+    // `.rs` source flags staleness through the `.rs` itself), so the
+    // scan is cached per process; the mtimes are read fresh on every
+    // call — an edited `host.js` or vendored grammar still reds the
+    // guard immediately.
+    static INCLUDES: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    let includes = INCLUDES.get_or_init(|| include_targets_of(&walked_source_files(&root)));
+    if let Some((path, mtime)) = newest_of(
+        walked_source_files(&root).into_iter().chain(includes.iter().cloned()),
+    ) {
         // 2s grace: mtime granularity + touch-vs-write skew.
         assert!(
             mtime <= built + std::time::Duration::from_secs(2),
@@ -149,21 +158,37 @@ pub fn ensure_fresh_binary() {
     }
 }
 
-/// G-774 — WHICH tree's sources the freshness guard walks. Extraction
-/// seam (behavior-preserving): today the guard always walks
-/// `worktree_root()` (the va10 redirect hands worktree runs the MAIN
-/// checkout's root); the G-774 fix re-points it under
-/// `CARGO_TARGET_DIR` to the tree that BUILT the binary.
+/// G-774 — WHICH tree's sources the freshness guard compares the
+/// binary against: the tree that BUILT the binary. Under
+/// `CARGO_TARGET_DIR` the binary in that dir was built by the current
+/// cargo invocation from the tree whose manifest root is embedded at
+/// compile time (`env!("CARGO_MANIFEST_DIR")`, UNREDIRECTED — the
+/// va10 `.worktrees/<n>` redirect must NOT apply here: the worktree
+/// that compiled the test binary is the tree whose sources produced
+/// the binary the lane gates run). With no override the binary is
+/// the one in `worktree_root()`'s target dir (the va10 redirect hands
+/// worktree runs the MAIN checkout's binary), so the guard walks the
+/// redirected main root there — again the tree the binary came from.
 fn guard_source_root() -> PathBuf {
-    worktree_root()
+    match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(_) => manifest_root(),
+        None => worktree_root(),
+    }
 }
 
-/// The freshness rule's walked source files under `root`. Extraction
-/// seam (behavior-preserving): today's rule — every `.rs` and
-/// `Cargo.toml` under `crates/` (target/tests/benches/examples dirs
-/// skipped) plus the workspace `Cargo.toml`/`Cargo.lock`. The G-775
-/// fix widens the set (vendored crates, include targets, cargo and
-/// toolchain config).
+/// G-775 — the freshness rule's WALKED SET (the SHARED rule; lane
+/// gate2 applies the same wording to the parity walker and CI's two
+/// aging steps — each ages exactly the set the guard reads): every
+/// `.rs` and `Cargo.toml` under `crates/` (target/tests/benches/
+/// examples dirs skipped, `build.rs` rides as a `.rs`); under
+/// `third_party/` each vendored crate's `Cargo.toml` and the files it
+/// compiles — the `.rs` sources plus the C grammar sources (`.c`/
+/// `.h`) the tree-sitter crates compile; every `include_str!`/
+/// `include_bytes!` target with a LITERAL path argument of the walked
+/// `.rs` files (collected by scanning the sources — no hand list;
+/// `concat!`/`env!`-shaped arguments are build OUTPUTS, not sources,
+/// and are skipped); plus the workspace `Cargo.toml`/`Cargo.lock`,
+/// `.cargo/config.toml` and `rust-toolchain.toml`.
 fn walked_source_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for entry in walkdir_shallow(&root.join("crates")) {
@@ -179,7 +204,24 @@ fn walked_source_files(root: &Path) -> Vec<PathBuf> {
             files.push(path.to_path_buf());
         }
     }
-    for name in ["Cargo.toml", "Cargo.lock"] {
+    for entry in walkdir_shallow(&root.join("third_party")) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if path.is_dir()
+            && matches!(name.as_str(), "target" | "tests" | "benches" | "examples")
+        {
+            continue;
+        }
+        if path.is_file()
+            && (Path::new(&name).extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("rs") || ext.eq_ignore_ascii_case("c") || ext.eq_ignore_ascii_case("h")
+            })
+                || name == "Cargo.toml")
+        {
+            files.push(path.to_path_buf());
+        }
+    }
+    for name in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml"] {
         let path = root.join(name);
         if path.is_file() {
             files.push(path);
@@ -188,11 +230,45 @@ fn walked_source_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// The newest walked source under `root` (the guard's comparison
-/// input). Pure — the G-775 unit leg pins the walked-set rule here.
-fn newest_walked_source(root: &Path) -> Option<(PathBuf, std::time::SystemTime)> {
+/// G-775 — the `include_str!`/`include_bytes!` targets of the walked
+/// `.rs` sources: LITERAL string paths resolved against the
+/// containing file's directory, collected by scanning — no hand list.
+fn include_targets_of(sources: &[PathBuf]) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    for source in sources {
+        let Ok(text) = std::fs::read_to_string(source) else { continue };
+        for marker in ["include_str!(", "include_bytes!("] {
+            let mut from = 0;
+            while let Some(found) = text[from..].find(marker) {
+                let after = from + found + marker.len();
+                if let Some(literal) = string_literal_at(&text, after) {
+                    let resolved = source.parent().unwrap_or_else(|| Path::new(".")).join(literal);
+                    if resolved.is_file() {
+                        targets.push(resolved);
+                    }
+                }
+                from = after;
+            }
+        }
+    }
+    targets
+}
+
+/// The string literal at/after `at` (whitespace skipped), or `None`
+/// when the argument is not a plain literal (`concat!`/`env!`-shaped
+/// arguments are build outputs, not sources).
+fn string_literal_at(text: &str, at: usize) -> Option<String> {
+    let rest = text[at..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+/// The newest of a set of files by mtime (the guard's comparison
+/// input).
+fn newest_of(files: impl Iterator<Item = PathBuf>) -> Option<(PathBuf, std::time::SystemTime)> {
     let mut newest: Option<(PathBuf, std::time::SystemTime)> = None;
-    for path in walked_source_files(root) {
+    for path in files {
         if let Ok(mtime) = path.metadata().and_then(|m| m.modified()) {
             let better = match &newest {
                 Some((_, best)) => mtime > *best,
@@ -206,6 +282,14 @@ fn newest_walked_source(root: &Path) -> Option<(PathBuf, std::time::SystemTime)>
     newest
 }
 
+/// The newest walked source under `root`, include targets included.
+/// Pure — the G-775 unit leg pins the walked-set rule here.
+fn newest_walked_source(root: &Path) -> Option<(PathBuf, std::time::SystemTime)> {
+    let files = walked_source_files(root);
+    let includes = include_targets_of(&files);
+    newest_of(files.into_iter().chain(includes))
+}
+
 // G-773 — the freshness-guard hook: a test replaces the guard with a
 // counter to pin that EVERY production-binary spawn path passes it
 // (the real guard runs on one spawn path today). `None` — the
@@ -216,6 +300,28 @@ static FRESHNESS_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(No
 /// (G-773's unit leg counts production-binary spawn paths).
 pub fn set_freshness_hook(hook: Option<fn()>) {
     *FRESHNESS_HOOK.lock().expect("freshness hook lock") = hook;
+}
+
+/// Run the freshness guard — the real check, or the test hook.
+fn run_freshness_guard() {
+    let hook = *FRESHNESS_HOOK.lock().expect("freshness hook lock");
+    match hook {
+        Some(counting) => counting(),
+        None => ensure_fresh_binary(),
+    }
+}
+
+/// G-773 — the ONE guarded constructor for the production binary:
+/// every spawn path — the TUI's [`TuiProcess::spawn`], the eleven
+/// direct `spawn_command` sites in the anchor files,
+/// [`service_start_with_env`], [`service_stop`] and the supervisor
+/// script's `OC_BIN` — takes the binary HERE, and no other take is
+/// guarded. It runs the guard (the injectable hook lets tests count
+/// spawn paths), then returns `sandbox.command(&opencode_bin_pub())`.
+#[must_use]
+pub fn production_command(sandbox: &Sandbox) -> Command {
+    run_freshness_guard();
+    sandbox.command(&opencode_bin_pub())
 }
 
 /// Minimal directory walker (no external deps): yields every file under
@@ -371,7 +477,7 @@ impl Sandbox {
     #[must_use]
     pub fn env(&self) -> Vec<(String, String)> {
         let s = &self.root;
-        vec![
+        let mut env = vec![
             ("HOME".into(), s.join("home").to_string_lossy().into_owned()),
             ("XDG_CONFIG_HOME".into(), s.join("xdg-config").to_string_lossy().into_owned()),
             ("XDG_DATA_HOME".into(), s.join("xdg-data").to_string_lossy().into_owned()),
@@ -382,7 +488,20 @@ impl Sandbox {
             // (0xc0de) would collide if two sandboxes ever overlapped.
             ("COLUMNS".into(), "120".into()),
             ("LINES".into(), "36".into()),
-        ]
+        ];
+        // G-799 — one models-dev catalog per run for BOTH ends: the
+        // pinned file + the fetch-off switch (the ref's
+        // server-process.ts:107-111 and the port's
+        // server_process_env.rs:76-78 both read them) — no catalog
+        // request, no per-end five-minute refresh phase. Absent (the
+        // fetch is unavailable): no switches — today's live-fetch
+        // behavior, never a freeze on two differently-vintaged
+        // snapshots.
+        if let Some(file) = models_catalog_file() {
+            env.push(("OPENCODE_MODELS_PATH".into(), file.display().to_string()));
+            env.push(("OPENCODE_DISABLE_MODELS_FETCH".into(), "1".into()));
+        }
+        env
     }
 
     /// Scrubbed child env: sandbox vars in, real-user OPENCODE_* out.
@@ -400,6 +519,15 @@ impl Sandbox {
         }
         for (key, value) in self.env() {
             cmd.env(key, value);
+        }
+        // G-798 — the port side runs the ONE pinned ripgrep through
+        // the product's own override (ripgrep_runner's resolution
+        // order reads OPENCODE_RG_PATH first), passed the way
+        // OC_PLUGIN_BUN is: an explicit product env key the harness
+        // sets on the child. Absent (fetch unavailable): the port
+        // resolves rg by its own order, as today.
+        if let Some(rg) = pinned_rg() {
+            cmd.env("OPENCODE_RG_PATH", &rg);
         }
         if let Some(shims) = &self.shim_dir {
             prepend_path(&mut cmd, &shims.join("shims"));
@@ -495,9 +623,29 @@ pub fn corpus_ref_dir() -> PathBuf {
     worktree_dir("tools/diff/realchain/corpus-ref")
 }
 
+/// G-766 — the sandbox root's last component: `t9w1-<pid>-<tag>`. The
+/// NON-ref side is padded with DIGITS ("000") so the two ends' roots
+/// are LENGTH EQUAL: the ref side's `sandbox(&format!("{tag}ref"))`
+/// root is three characters longer, and the footer location label's
+/// truncation util (equal budgets on both ends, G-744) sits exactly
+/// at the fit boundary — the shorter port component fits where the
+/// ref's is cut, a false divergence (the v21b close-noactive row; the
+/// v22a-marquee rows under a longer root). The pad must be DIGITS: a
+/// letter pad would make truncated port rows match the
+/// `v22a-marquee-footer-path-tailless-midtag-ellipsis` tripwire
+/// (adjudications.json:1078, `t9w1-\d+-v22ama[a-z]*…`). The gateway's
+/// `--redact` list builds its roots through HERE too — one rule.
+fn sandbox_root_name(tag: &str) -> String {
+    if tag.ends_with("ref") {
+        format!("t9w1-{}-{tag}", std::process::id())
+    } else {
+        format!("t9w1-{}-{tag}000", std::process::id())
+    }
+}
+
 #[must_use]
 pub fn sandbox(tag: &str, gateway_port: u16) -> Sandbox {
-    let root = Path::new("/tmp/opencode").join(format!("t9w1-{}-{tag}", std::process::id()));
+    let root = Path::new("/tmp/opencode").join(sandbox_root_name(tag));
     for dir in ["home", "xdg-config", "xdg-data", "xdg-state", "xdg-cache", "project"] {
         std::fs::create_dir_all(root.join(dir)).expect("sandbox dir");
     }
@@ -723,12 +871,15 @@ impl Gateway {
         for corpus in extra_corpus {
             cmd.arg("--corpus").arg(corpus);
         }
-        // PID-unique sandbox paths must hash equal across runs. The ref
-        // lane's root (`…-<tag>ref`) is a strict prefix extension of the
-        // rust root, so it must be redacted FIRST.
+        // PID-unique sandbox paths must hash equal across runs. G-766:
+        // the ref root (`…-<tag>ref`) and the PADDED port root
+        // (`…-<tag>000`) are both built through `sandbox_root_name`
+        // (one rule), so the mirror of the pad lives HERE — the ref
+        // root is redacted FIRST (a prefix extension of the unpadded
+        // form), then the padded port root.
         for redaction in [
-            format!("/tmp/opencode/t9w1-{}-{}ref", std::process::id(), tag),
-            format!("/tmp/opencode/t9w1-{}-{}", std::process::id(), tag),
+            format!("/tmp/opencode/{}", sandbox_root_name(&format!("{tag}ref"))),
+            format!("/tmp/opencode/{}", sandbox_root_name(tag)),
         ] {
             cmd.arg("--redact").arg(format!("{redaction}:__SANDBOX__"));
         }
@@ -919,8 +1070,9 @@ impl TuiProcess {
     /// TIOCSCTTY — the TUI demands a real controlling terminal).
     #[must_use]
     pub fn spawn(sandbox: &Sandbox, cols: u16, rows: u16) -> TuiProcess {
-        ensure_fresh_binary();
-        let command = sandbox.command(&opencode_bin());
+        // G-773: the guarded constructor — the freshness guard runs
+        // here, exactly as it did before the constructor existed.
+        let command = production_command(sandbox);
         TuiProcess::spawn_command(command, cols, rows)
     }
 
@@ -1241,6 +1393,12 @@ exit 0
         .and_then(|v| v.as_u64())
         .map(|v| v.to_string())
         .unwrap_or_default();
+    // G-773: `OC_BIN` is a production-binary spawn DEFERRED to the
+    // supervisor's teardown run (`"$OC_BIN" service stop`) — the
+    // binary is taken through the guarded constructor, so the guard
+    // runs HERE, at arm time (the supervisor itself execs long after
+    // this process is gone).
+    let oc_bin = production_command(sandbox).get_program().to_owned();
     let mut command = sandbox.command(&PathBuf::from("/bin/sh"));
     command
         .arg("-c")
@@ -1248,7 +1406,7 @@ exit 0
         .arg("daemon-supervisor")
         .arg(test_pid.to_string())
         .arg(&daemon_pid)
-        .env("OC_BIN", opencode_bin())
+        .env("OC_BIN", &oc_bin)
         .env("OC_STATE", sandbox.root.join("xdg-state"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1351,7 +1509,9 @@ pub fn service_start_with_env(sandbox: &Sandbox, extra_env: &[(String, String)])
     // Defensive pre-clean: a previous run's daemon on this sandbox's
     // fixed port would wedge `ensure` (its own graceful stop path).
     service_stop(sandbox);
-    let mut command = sandbox.command(&opencode_bin());
+    // G-773: the guarded constructor — the daemon boot is a
+    // production-binary spawn.
+    let mut command = production_command(sandbox);
     command.args(["service", "start"]);
     arm_pdeathsig(&mut command);
     for (key, value) in extra_env {
@@ -1424,7 +1584,12 @@ pub fn service_start_with_env(sandbox: &Sandbox, extra_env: &[(String, String)])
 /// `opencode-rust service stop` under the sandbox env — the daemon's
 /// own graceful stop path.
 pub fn service_stop(sandbox: &Sandbox) {
-    let _ = sandbox.command(&opencode_bin()).args(["service", "stop"]).output();
+    // G-773: routed through the guarded constructor like every other
+    // production-binary spawn; the stop path KEEPS its
+    // ignore-on-missing behaviour — the stop RESULT (no daemon, a
+    // failed stop) stays best-effort (`let _ =`); only the freshness
+    // contract now runs before the spawn.
+    let _ = production_command(sandbox).args(["service", "stop"]).output();
 }
 
 /// W6 harness hardening — the T9 lane's panic-safe daemon cleaner:
@@ -1571,7 +1736,9 @@ pub fn ref_lane_skip_reason() -> Option<String> {
 /// its provisioning steps — exactly this function's three
 /// conditions), so the fifteen paired anchor targets run there for
 /// real; the battery targets and every other CI job keep the skip by
-/// design (the battery's coverage ruling is the local merge gate). On
+/// design (the battery targets skip in CI today; whether they join
+/// the anchors job is pending the owner's ruling — until then the
+/// local merge gate is their coverage). On
 /// machines that DO carry the lane (`T9_REF_ROOT` default the pinned
 /// ref-source sibling, `T9_BUN` default the main checkout's
 /// `tools/bin/bun-1.4.2`), the tests run directly; a
@@ -1595,7 +1762,10 @@ pub struct RefStage {
 /// `/root` caches, so without the PATH scan the ref side of CI's
 /// anchors job would stage no rg and `realchain_va17`'s V17F
 /// assertion (the staged binary the @-file search needs) would go
-/// deterministically RED.
+/// deterministically RED. G-798: an EMPTY PATH entry joins to a bare
+/// relative `rg` — the candidate would resolve against whatever cwd
+/// the child happens to run in, so empty entries are skipped (no
+/// relative candidate).
 #[must_use]
 fn host_rg_probe_candidates(path_env: Option<std::ffi::OsString>) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = [
@@ -1607,9 +1777,201 @@ fn host_rg_probe_candidates(path_env: Option<std::ffi::OsString>) -> Vec<PathBuf
     .map(Path::to_path_buf)
     .collect();
     if let Some(path) = path_env {
-        candidates.extend(std::env::split_paths(&path).map(|dir| dir.join("rg")));
+        candidates.extend(
+            std::env::split_paths(&path)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map(|dir| dir.join("rg")),
+        );
     }
     candidates
+}
+
+/// G-798 — the ref-side staging candidates, in order: the PINNED
+/// build first (when the fetch succeeded — the reference's pin,
+/// binary.ts:14), then the three opencode bin caches, then every
+/// host-PATH rg (empty entries skipped). The three caches stay the
+/// fallback when the pin fetch is unavailable. Pure — the unit legs
+/// pin the order and the empty-entry rule.
+#[must_use]
+fn rg_staging_candidates(pinned: Option<&Path>, path_env: Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = pinned.map(Path::to_path_buf).into_iter().collect();
+    candidates.extend(host_rg_probe_candidates(path_env));
+    candidates
+}
+
+/// The first line of `rg --version` (e.g. `ripgrep 15.1.0`), for the
+/// version contracts below.
+#[must_use]
+pub fn rg_version(rg: &Path) -> Option<String> {
+    let output = std::process::Command::new(rg).arg("--version").output().ok()?;
+    Some(String::from_utf8_lossy(&output.stdout).lines().next()?.trim().to_owned())
+}
+
+/// The reference's ripgrep pin (`binary.ts:14`).
+const RG_PIN_VERSION: &str = "15.1.0";
+
+/// The release asset row for this host (the port's platform mapping,
+/// `ripgrep_runner.rs:43-53`, mirrored here — the harness cannot
+/// depend on oc-core).
+fn rg_release_asset() -> Option<(&'static str, &'static str)> {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("x86_64", "linux") => Some(("ripgrep-15.1.0-x86_64-unknown-linux-musl", "tar.gz")),
+        ("aarch64", "linux") => Some(("ripgrep-15.1.0-aarch64-unknown-linux-gnu", "tar.gz")),
+        ("x86_64", "macos") => Some(("ripgrep-15.1.0-x86_64-apple-darwin", "tar.gz")),
+        ("aarch64", "macos") => Some(("ripgrep-15.1.0-aarch64-apple-darwin", "tar.gz")),
+        _ => None,
+    }
+}
+
+/// G-798 — the ONE ripgrep both ends of a paired run use: the
+/// reference's pin (15.1.0), fetched ONCE into the shared cache dir
+/// `/tmp/opencode/t9w1-rg-pin-15.1.0/` (python3 for HTTPS + tar.gz —
+/// no test-crate deps; `ref_stage` warms it at rig setup, outside the
+/// timed window; `Sandbox::command` re-reads the warm cache).
+/// Returns `None` when the fetch is unavailable (offline) — the
+/// caller falls back to [`host_rg_probe_candidates`] and the log
+/// says which build ran.
+fn pinned_rg() -> Option<PathBuf> {
+    static PIN: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    PIN.get_or_init(fetch_pinned_rg).clone()
+}
+
+fn fetch_pinned_rg() -> Option<PathBuf> {
+    let dir = Path::new("/tmp/opencode").join(format!("t9w1-rg-pin-{RG_PIN_VERSION}"));
+    let rg = dir.join("rg");
+    if rg.is_file() && rg_version(&rg).as_deref().is_some_and(is_pin_version) {
+        return Some(rg);
+    }
+    let (asset, extension) = rg_release_asset()?;
+    let url = format!(
+        "https://github.com/BurntSushi/ripgrep/releases/download/{RG_PIN_VERSION}/{asset}.{extension}"
+    );
+    let _ = std::fs::create_dir_all(&dir);
+    // python3: HTTPS + tar.gz with per-pid temp names (concurrent rig
+    // processes may race the cold cache; the final rename is atomic).
+    let script = r#"
+import os, shutil, sys, tarfile, tempfile, urllib.request
+url, dest = sys.argv[1], sys.argv[2]
+tmp = tempfile.mkdtemp(dir=dest)
+try:
+    req = urllib.request.Request(url, headers={"User-Agent": "opencode-rust-test-harness"})
+    with urllib.request.urlopen(req, timeout=60) as r, open(os.path.join(tmp, "rg.tgz"), "wb") as f:
+        shutil.copyfileobj(r, f)
+    with tarfile.open(os.path.join(tmp, "rg.tgz")) as tar:
+        member = next(m for m in tar.getmembers() if m.name.endswith("/rg"))
+        member.name = "rg"
+        member.mode = 0o755
+        tar.extract(member, tmp)
+    staged = os.path.join(dest, "rg.part-{}".format(os.getpid()))
+    os.replace(os.path.join(tmp, "rg"), staged)
+    os.replace(staged, os.path.join(dest, "rg"))
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+"#;
+    let fetched = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(&url)
+        .arg(&dir)
+        .output();
+    match fetched {
+        Ok(status) if status.status.success() => {}
+        other => {
+            eprintln!(
+                "[G-798] rg pin: fetch unavailable ({url}) — falling back to the host probe; \
+                 stderr: {}",
+                other.map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned()).unwrap_or_default()
+            );
+            return None;
+        }
+    }
+    match rg_version(&rg) {
+        Some(version) if is_pin_version(&version) => {
+            eprintln!("[G-798] rg pin: staged {version} ({})", rg.display());
+            Some(rg)
+        }
+        version => {
+            eprintln!(
+                "[G-798] rg pin: fetched binary reports {version:?}, expected the pin — \
+                 falling back to the host probe"
+            );
+            None
+        }
+    }
+}
+
+/// The version line of the pinned build — `ripgrep 15.1.0` (optionally
+/// followed by the rev suffix the binary prints).
+#[must_use]
+pub fn is_pin_version(version: &str) -> bool {
+    version.strip_prefix("ripgrep 15.1.0").is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(' ')
+    })
+}
+
+/// G-799 — the ONE models-dev catalog both ends boot from: a cached
+/// copy of `https://models.opencode.ai/api.json` — BOTH ends' default
+/// source (the ref's `defaultSource`, models-dev.ts:279; the port's
+/// `DEFAULT_SOURCE`, provider_catalog/refresh.rs:25) — refreshed at
+/// most once a day (mtime window) at rig setup (`ref_stage` warms it
+/// outside the timed window; `Sandbox::env` re-reads the warm cache).
+/// Returns `None` when the fetch is unavailable (offline): then the
+/// harness passes NO switches (today's live-fetch behavior) — a
+/// fetch-off without a file would freeze both ends on their own
+/// differently-vintaged snapshots.
+fn models_catalog_file() -> Option<PathBuf> {
+    static CATALOG: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(stage_models_catalog).clone()
+}
+
+fn stage_models_catalog() -> Option<PathBuf> {
+    let dir = std::env::var_os("T9_MODELS_PIN_DIR")
+        .map_or_else(|| Path::new("/tmp/opencode").join("t9w1-models-pin"), PathBuf::from);
+    let file = dir.join("api.json");
+    let fresh = file
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|mtime| mtime.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_secs(24 * 60 * 60));
+    if !fresh {
+        let _ = std::fs::create_dir_all(&dir);
+        let script = r#"
+import os, shutil, sys, urllib.request
+url, dest = sys.argv[1], sys.argv[2]
+tmp = os.path.join(os.path.dirname(dest), "api.json.part-{}".format(os.getpid()))
+req = urllib.request.Request(url, headers={"User-Agent": "opencode-rust-test-harness"})
+with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+    shutil.copyfileobj(r, f)
+os.replace(tmp, dest)
+"#;
+        let fetched = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg("https://models.opencode.ai/api.json")
+            .arg(&file)
+            .output();
+        match fetched {
+            Ok(status) if status.status.success() => {}
+            other => {
+                eprintln!(
+                    "[G-799] catalog pin: fetch unavailable — passing no switches (today's \
+                     live-fetch behavior); stderr: {}",
+                    other
+                        .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
+                        .unwrap_or_default()
+                );
+                return None;
+            }
+        }
+    }
+    if file.is_file() {
+        let size = file.metadata().map(|meta| meta.len()).unwrap_or_default();
+        eprintln!("[G-799] catalog pin: {size} bytes ({})", file.display());
+        Some(file)
+    } else {
+        None
+    }
 }
 
 /// Verify the ref tree + runtime contract, then stage the runtime copy
@@ -1650,22 +2012,33 @@ pub fn ref_stage(sandbox: &Sandbox) -> RefStage {
         .expect("write opencode wrapper");
     set_exec_bit(&wrapper);
 
+    // G-798/G-799 — warm the two pins at rig SETUP, outside the timed
+    // window: the ripgrep pin and the catalog pin are fetched once
+    // into their shared cache dirs; every later `Sandbox::command` /
+    // `Sandbox::env` call re-reads the warm cache.
+    let pinned = pinned_rg();
+    let _ = models_catalog_file();
+
     // va20 (T6, from realchain_va17's v17f inline block): the ref
     // server's `client.api.file.find` (the @-file popup's search)
     // backs onto ripgrep — the ref server resolves `rg` from PATH
     // (any version; the system binary short-circuits the pinned
-    // download) — so the host rg binary is staged next to the staged
-    // bun (this dir is FIRST on the ref PATH). Idempotent (staged rg
-    // survives re-stages); a fully-missing probe is NON-fatal here —
-    // the scenarios that need the search assert the staged binary
+    // download) — so a staged rg sits next to the staged bun (this
+    // dir is FIRST on the ref PATH). Idempotent (staged rg survives
+    // re-stages); a fully-missing probe is NON-fatal here — the
+    // scenarios that need the search assert the staged binary
     // themselves. G-770 (ci1): the probe falls through to the host
     // PATH after the three caches (runners have ripgrep there).
+    // G-798 (rig1): the PINNED build (the reference's 15.1.0) comes
+    // FIRST — the two ends of a paired run run the same rg build; the
+    // caches stay the fallback when the fetch is unavailable, and the
+    // log says which build ran.
     let staged_rg = bin_dir.join("rg");
     if !staged_rg.exists() {
         let mut staged = false;
-        for host_rg in host_rg_probe_candidates(std::env::var_os("PATH")) {
-            if host_rg.is_file() {
-                std::fs::copy(&host_rg, &staged_rg).unwrap_or_else(|e| panic!("stage rg: {e}"));
+        for candidate in rg_staging_candidates(pinned.as_deref(), std::env::var_os("PATH")) {
+            if candidate.is_file() {
+                std::fs::copy(&candidate, &staged_rg).unwrap_or_else(|e| panic!("stage rg: {e}"));
                 set_exec_bit(&staged_rg);
                 staged = true;
                 break;
@@ -1677,6 +2050,26 @@ pub fn ref_stage(sandbox: &Sandbox) -> RefStage {
                  @-file search scenarios will fail their staged-rg assertions"
             );
         }
+    }
+    // G-798 — the run's log says which build ran on each end: the ref
+    // end through the staged bin dir, the port end through
+    // OPENCODE_RG_PATH (the same pinned file when the fetch
+    // succeeded; the port resolves its own when it did not).
+    let ref_rg_version = rg_version(&staged_rg);
+    match &pinned {
+        Some(pin) => eprintln!(
+            "[G-798] ref end rg: {} ({}) ; port end rg: {} (OPENCODE_RG_PATH={})",
+            ref_rg_version.as_deref().unwrap_or("<no version>"),
+            staged_rg.display(),
+            rg_version(pin).as_deref().unwrap_or("<no version>"),
+            pin.display()
+        ),
+        None => eprintln!(
+            "[G-798] ref end rg: {} ({}) ; port end rg: resolves its own (the pin fetch was \
+             unavailable)",
+            ref_rg_version.as_deref().unwrap_or("<no version>"),
+            staged_rg.display()
+        ),
     }
 
     let project = sandbox.root.join("project");
@@ -3805,18 +4198,19 @@ mod rig1_unit_tests {
         // (c) service_start_with_env — the managed-daemon boot (only
         // when the binary exists: it is a REAL production spawn; with
         // the binary absent the leg would panic inside the spawn, not
-        // the guard).
+        // the guard). Count: the pre-clean `service_stop` (+1), the
+        // daemon-start command (+1), the supervisor arm (+1) — every
+        // production spawn in the call passes the guard exactly once.
         if opencode_bin_pub().is_file() {
             let server = service_start_with_env(&sb, &[]);
             let _ = server.url;
             assert_eq!(
                 HOOK_HITS.load(Ordering::SeqCst),
-                3,
-                "G-773: service_start_with_env's production spawn (and its supervisor arm) must \
-                 pass the freshness guard"
+                5,
+                "G-773: service_start_with_env's production spawns (pre-clean stop, start, \
+                 supervisor arm) must each pass the freshness guard"
             );
-            // Daemon teardown (the pre-clean stop in every later call
-            // is another guarded spawn — not counted here).
+            // Daemon teardown (another guarded spawn — not counted).
             service_stop(&sb);
         } else {
             eprintln!(
@@ -3932,6 +4326,30 @@ mod rig1_unit_tests {
                 candidate.display()
             );
         }
+    }
+
+    /// G-798 — the pinned build PRECEDES the caches in the staging
+    /// order (when the fetch succeeded): the pin, then the three
+    /// opencode bin caches, then the host PATH. With no pin the
+    /// caches lead (G-770's fallback order, unchanged). The unfixed
+    /// side of this leg is the run-level one: the staged build was
+    /// the first cache's 14.1.1 (quoted in the lane report) — the
+    /// pure function did not exist before the pin.
+    #[test]
+    fn g798_pinned_build_precedes_the_caches() {
+        let candidates = rg_staging_candidates(
+            Some(Path::new("/pin/rg")),
+            Some(std::ffi::OsString::from("/x:/y")),
+        );
+        assert_eq!(candidates[0], Path::new("/pin/rg"));
+        assert_eq!(candidates[1], Path::new("/root/.local/share/opencode/bin/rg"));
+        assert_eq!(candidates[2], Path::new("/root/.cache/opencode/bin/rg"));
+        assert_eq!(candidates[3], Path::new("/root/.cache/opencode-rust/bin/rg"));
+        assert_eq!(candidates[4], Path::new("/x/rg"));
+        assert_eq!(candidates[5], Path::new("/y/rg"));
+        let fallback = rg_staging_candidates(None, Some(std::ffi::OsString::from("/x")));
+        assert_eq!(fallback[0], Path::new("/root/.local/share/opencode/bin/rg"));
+        assert_eq!(fallback[3], Path::new("/x/rg"));
     }
 
     /// G-799 — both ends' child environments carry the two catalog

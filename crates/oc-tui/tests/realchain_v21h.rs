@@ -217,7 +217,7 @@ fn v21h_resume_agent_pair() {
     // Phase 1 — the AGENT-SEEDED pair: `mini --agent plan` creates
     // the session with the explicit agent and runs the subagent
     // round-trip (the with-input face: both ends carry "Plan").
-    let mut rust_command = rust.command(&realchain_harness::opencode_bin_pub());
+    let mut rust_command = realchain_harness::production_command(&rust);
     rust_command.arg("mini").arg("--agent").arg("plan");
     rust_command.env("PWD", rust.project.display().to_string());
     let mut rust_tui = TuiProcess::spawn_command(rust_command, COLS, ROWS);
@@ -257,7 +257,7 @@ fn v21h_resume_agent_pair() {
     // transcript, then a NEW prompt runs turn-003 — the settled
     // statusline's agent group + the turn summary row read the
     // STORED agent through the resume seam.
-    let mut rust_command = rust.command(&realchain_harness::opencode_bin_pub());
+    let mut rust_command = realchain_harness::production_command(&rust);
     rust_command.arg("mini").arg("--continue");
     rust_command.env("PWD", rust.project.display().to_string());
     let mut rust_tui = TuiProcess::spawn_command(rust_command, COLS, ROWS);
