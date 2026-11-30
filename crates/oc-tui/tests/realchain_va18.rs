@@ -94,8 +94,10 @@ fn v18_rig(tag: &str, cols: u16, rows: u16) -> V18Rig {
     let server = service_start(&rust);
     let _ = server.url;
     // The rust mini: the production binary's `mini` subcommand over
-    // the sandbox's own running server.
-    let mut rust_cmd = rust.command(&opencode_bin());
+    // the sandbox's own running server — taken through the guarded
+    // constructor (G-773: the freshness guard runs on every
+    // production-binary spawn path).
+    let mut rust_cmd = realchain_harness::production_command(&rust);
     rust_cmd.args(["mini", "--no-replay"]);
     let rust_tui = TuiProcess::spawn_command(rust_cmd, cols, rows);
     // The ref mini: the CLI entry's `mini` command (the same host the
@@ -104,12 +106,6 @@ fn v18_rig(tag: &str, cols: u16, rows: u16) -> V18Rig {
     ref_cmd.arg(&stage.entry).args(["mini", "--no-replay"]);
     let ref_tui = TuiProcess::spawn_command(ref_cmd, cols, rows);
     V18Rig { _lane: lane, _gateway: gateway, rust, refbox, stage, rust_tui, ref_tui }
-}
-
-fn opencode_bin() -> std::path::PathBuf {
-    // The harness's own binary resolution (`TuiProcess::spawn` execs
-    // the same freshness-checked path).
-    realchain_harness::opencode_bin_pub()
 }
 
 impl Drop for V18Rig {

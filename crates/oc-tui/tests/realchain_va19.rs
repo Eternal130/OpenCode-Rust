@@ -286,7 +286,7 @@ fn sub_rig(tag: &str) -> SubRig {
     // prefers `$PWD` — the inherited test-runner PWD would drag the
     // session into the worktree) and the cursor probe gets answered
     // (the layout docks at the probed row).
-    let mut rust_command = rust.command(&realchain_harness::opencode_bin_pub());
+    let mut rust_command = realchain_harness::production_command(&rust);
     rust_command.arg("mini");
     rust_command.env("PWD", rust.project.display().to_string());
     let rust_tui = TuiProcess::spawn_command(rust_command, COLS, ROWS);

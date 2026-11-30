@@ -61,7 +61,9 @@ use std::time::{Duration, Instant};
 /// the ref checkout and the pinned bun runtime are ENVIRONMENT
 /// dependencies this lane does not assume — absent means SKIP here
 /// with the reason (never a red); on CI that applies to the BATTERY
-/// targets only (their coverage ruling is the local merge gate) — the
+/// targets only (the battery targets skip in CI today; whether they
+/// join the anchors job is pending the owner's ruling — until then
+/// the local merge gate is their coverage) — the
 /// fifteen paired anchor targets run provisioned in ci.yml's
 /// `anchors` job (T9_REF_ROOT/T9_BUN explicit; its pre-flight
 /// `test -f`s are exactly this macro's three skip conditions). On a
