@@ -81,23 +81,18 @@ fn wait_plugins_loaded(
         let (status, body) =
             http_get(&format!("{}/api/plugin", server.url), server.password.as_deref())
                 .unwrap_or((0, String::new()));
-        let loaded = serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|value| {
-                value.get("data").and_then(|data| data.as_array()).map(|rows| {
-                    rows.iter()
-                        .filter_map(|row| row.get("id").and_then(serde_json::Value::as_str))
-                        .map(str::to_owned)
-                        .collect::<Vec<String>>()
-                })
-            });
+        let loaded = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|value| {
+            value.get("data").and_then(|data| data.as_array()).map(|rows| {
+                rows.iter()
+                    .filter_map(|row| row.get("id").and_then(serde_json::Value::as_str))
+                    .map(str::to_owned)
+                    .collect::<Vec<String>>()
+            })
+        });
         if let Some(ids) = loaded {
             if status == 200 {
-                let missing: Vec<String> = bare
-                    .iter()
-                    .filter(|want| !ids.contains(want))
-                    .cloned()
-                    .collect();
+                let missing: Vec<String> =
+                    bare.iter().filter(|want| !ids.contains(want)).cloned().collect();
                 if missing.is_empty() {
                     return None;
                 }
@@ -111,23 +106,18 @@ fn wait_plugins_loaded(
     let (status, body) =
         http_get(&format!("{}/api/plugin", server.url), server.password.as_deref())
             .unwrap_or((0, String::new()));
-    let loaded = serde_json::from_str::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|value| {
-            value.get("data").and_then(|data| data.as_array()).map(|rows| {
-                rows.iter()
-                    .filter_map(|row| row.get("id").and_then(|row| row.as_str()))
-                    .map(str::to_owned)
-                    .collect::<Vec<String>>()
-            })
-        });
+    let loaded = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|value| {
+        value.get("data").and_then(|data| data.as_array()).map(|rows| {
+            rows.iter()
+                .filter_map(|row| row.get("id").and_then(|row| row.as_str()))
+                .map(str::to_owned)
+                .collect::<Vec<String>>()
+        })
+    });
     if let Some(ids) = loaded {
         if status == 200 {
-            let missing: Vec<String> = bare
-                .iter()
-                .filter(|want| !ids.contains(want))
-                .cloned()
-                .collect();
+            let missing: Vec<String> =
+                bare.iter().filter(|want| !ids.contains(want)).cloned().collect();
             return Some(missing);
         }
     }

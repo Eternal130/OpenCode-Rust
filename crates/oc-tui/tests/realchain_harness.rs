@@ -347,7 +347,15 @@ fn walkdir_shallow(root: &Path) -> Vec<std::fs::DirEntry> {
 }
 
 /// G-827/G-826 — a pure-Rust sha256 (the harness takes no test-crate
-/// deps; the digest pins need one). Standard FIPS 180-4.
+/// deps; the digest pins need one). Standard FIPS 180-4. The K table and
+/// the a..h working variables keep the spec's own names and literal
+/// shapes (the repo's standing allow for spec-literal code).
+#[allow(
+    clippy::min_ident_chars,
+    clippy::many_single_char_names,
+    clippy::unreadable_literal,
+    clippy::similar_names
+)]
 fn sha256_hex(bytes: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -380,20 +388,14 @@ fn sha256_hex(bytes: &[u8]) -> String {
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let choose = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(choose)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
+            let temp1 =
+                h.wrapping_add(s1).wrapping_add(choose).wrapping_add(K[i]).wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let majority = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(majority);
@@ -557,7 +559,8 @@ pub fn lane_lock() -> LaneGuard {
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|shards| *shards > 0)
         .unwrap_or(1);
-    let (file, shard, waited_ms) = acquire_lane_lock(Path::new("/tmp/opencode"), shards, std::process::id());
+    let (file, shard, waited_ms) =
+        acquire_lane_lock(Path::new("/tmp/opencode"), shards, std::process::id());
     record_lane_lock(shards, shard, waited_ms);
     LaneGuard { _file: file, shard }
 }
@@ -915,8 +918,10 @@ fn ephemeral_port_range() -> (u32, u32) {
         return fallback;
     };
     let mut parts = text.split_whitespace();
-    match (parts.next().and_then(|v| v.parse::<u32>().ok()), parts.next().and_then(|v| v.parse::<u32>().ok()))
-    {
+    match (
+        parts.next().and_then(|v| v.parse::<u32>().ok()),
+        parts.next().and_then(|v| v.parse::<u32>().ok()),
+    ) {
         (Some(low), Some(high)) if low >= 1024 && high > low => (low, high),
         _ => fallback,
     }
@@ -995,10 +1000,8 @@ pub fn port_owner_report(port: u16) -> String {
                 continue;
             }
             let inode = fields.nth(5).unwrap_or_default().to_owned();
-            let state_name = STATES
-                .iter()
-                .find(|(code, _)| *code == state)
-                .map_or(state, |(_, name)| *name);
+            let state_name =
+                STATES.iter().find(|(code, _)| *code == state).map_or(state, |(_, name)| *name);
             owners.push(format!("state {state_name} (inode {inode})"));
             // The owning pid: a /proc scan for the socket inode.
             if let Ok(entries) = std::fs::read_dir("/proc") {
@@ -2215,9 +2218,7 @@ fn ref_rg_resolution(sandbox: &Sandbox, bin_dir: &Path) -> ResolvedRg {
     }
     search.push(bin_dir.to_path_buf());
     if let Some(path) = std::env::var_os("PATH") {
-        search.extend(
-            std::env::split_paths(&path).filter(|dir| !dir.as_os_str().is_empty()),
-        );
+        search.extend(std::env::split_paths(&path).filter(|dir| !dir.as_os_str().is_empty()));
     }
     // The ref's global bin (which.ts searches it LAST).
     let global_bin = sandbox.root.join("xdg-cache/opencode/bin");
@@ -2397,15 +2398,12 @@ fn fetch_pinned_rg() -> Option<PathBuf> {
             let reason = "no pinned sha256 row for this platform — the cache cannot be \
                           verified, refusing to execute it"
                 .to_owned();
-            record_rg_fallback(reason.clone());
+            record_rg_fallback(&reason);
             eprintln!("[G-798] rg pin: {reason}; falling back to the host probe");
             return None;
         };
         if let Err(message) = verify_pinned_digest(&rg, binary_sha) {
-            panic!(
-                "G-827: {message} (asset {asset}; delete {} to re-fetch)",
-                dir.display()
-            );
+            panic!("G-827: {message} (asset {asset}; delete {} to re-fetch)", dir.display());
         }
         // Digest passed — reading the version is now safe.
         let version = rg_version(&rg);
@@ -2418,7 +2416,7 @@ fn fetch_pinned_rg() -> Option<PathBuf> {
         let reason = "no pinned sha256 row for this platform — refusing to fetch unverified \
                       bytes"
             .to_owned();
-        record_rg_fallback(reason.clone());
+        record_rg_fallback(&reason);
         eprintln!("[G-798] rg pin: {reason}; falling back to the host probe");
         return None;
     };
@@ -2475,7 +2473,7 @@ finally:
                     .unwrap_or_default()
             );
             eprintln!("[G-798] rg pin: {reason} — falling back to the host probe");
-            record_rg_fallback(reason);
+            record_rg_fallback(&reason);
             return None;
         }
     };
@@ -2590,7 +2588,7 @@ fn record_rg_pin(path: &Path, sha256: &str, version: Option<&str>) {
     });
 }
 
-fn record_rg_fallback(reason: String) {
+fn record_rg_fallback(reason: &str) {
     pins_mut(|pins| {
         pins.rg_source = Some(format!("fallback: {reason}"));
     });
@@ -2614,7 +2612,7 @@ fn record_catalog_pin(path: &Path, bytes: usize, sha256: &str) {
     });
 }
 
-fn record_catalog_fallback(reason: String) {
+fn record_catalog_fallback(reason: &str) {
     pins_mut(|pins| {
         pins.catalog.source = format!("fallback: {reason}");
     });
@@ -2641,7 +2639,7 @@ pub fn rig_knobs() -> serde_json::Value {
     })
 }
 
-fn resolved_rg_json(entry: &Option<ResolvedRg>) -> serde_json::Value {
+fn resolved_rg_json(entry: Option<&ResolvedRg>) -> serde_json::Value {
     match entry {
         None => serde_json::Value::Null,
         Some(rg) => serde_json::json!({
@@ -2670,9 +2668,9 @@ pub fn rig_block() -> serde_json::Value {
     );
     serde_json::json!({
         "rg": {
-            "pin": resolved_rg_json(&Some(pins.rg_pin)),
-            "port": resolved_rg_json(&pins.rg_port),
-            "ref": resolved_rg_json(&pins.rg_ref),
+            "pin": resolved_rg_json(Some(&pins.rg_pin)),
+            "port": resolved_rg_json(pins.rg_port.as_ref()),
+            "ref": resolved_rg_json(pins.rg_ref.as_ref()),
             "source": pins.rg_source,
         },
         "catalog": {
@@ -2708,9 +2706,7 @@ fn assert_rig_pins() {
     let catalog_source = view.catalog.source.clone();
     let ref_resolved = view.rg_ref.as_ref().is_some_and(|rg| rg.path.is_some());
     let port_resolved = view.rg_port.as_ref().is_some_and(|rg| rg.path.is_some());
-    let optout = std::env::var(PIN_FALLBACK_OPTOUT_ENV)
-        .ok()
-        .filter(|value| !value.is_empty());
+    let optout = std::env::var(PIN_FALLBACK_OPTOUT_ENV).ok().filter(|value| !value.is_empty());
     if let Some(reason) = &optout {
         eprintln!(
             "[G-826] rig pins: fallback accepted — declared reason: {reason} (rg source: \
@@ -2830,8 +2826,9 @@ fn validate_catalog_body(bytes: &[u8]) -> Result<(), String> {
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) < CATALOG_SIZE_FLOOR {
         return Err(format!(
             "the staged body is {} bytes — under the {CATALOG_SIZE_FLOOR}-byte floor (empty or \
-             truncated body)"
-        , bytes.len()));
+             truncated body)",
+            bytes.len()
+        ));
     }
     match serde_json::from_slice::<serde_json::Value>(bytes) {
         Ok(value) if value.is_object() => Ok(()),
@@ -2922,7 +2919,7 @@ finally:
                     "[G-799] catalog pin: {reason} — passing no switches (today's live-fetch \
                      behavior)"
                 );
-                record_catalog_fallback(reason);
+                record_catalog_fallback(&reason);
                 return None;
             }
         }
@@ -4769,9 +4766,7 @@ fn write_diff_report(
     let _ = writeln!(
         text,
         "rig: rg source {} ; ref rg {} ; port rg {} ; catalog {} ; lane_lock {}",
-        report["rig"]["rg"]["source"]
-            .as_str()
-            .unwrap_or("?"),
+        report["rig"]["rg"]["source"].as_str().unwrap_or("?"),
         report["rig"]["rg"]["ref"]["path"].as_str().unwrap_or("?"),
         report["rig"]["rg"]["port"]["path"].as_str().unwrap_or("?"),
         report["rig"]["catalog"]["source"].as_str().unwrap_or("?"),
@@ -5426,8 +5421,11 @@ mod rig1_unit_tests {
         // validation (a JSON object at/above the size floor) — the
         // old 16-byte `{"fixture": true}` body would now (correctly)
         // fail it. The assertions below are unchanged.
-        std::fs::write(&catalog, format!("{{\"fixture\": true, \"pad\": \"{}\"}}", "x".repeat(1100)))
-            .expect("fixture catalog");
+        std::fs::write(
+            &catalog,
+            format!("{{\"fixture\": true, \"pad\": \"{}\"}}", "x".repeat(1100)),
+        )
+        .expect("fixture catalog");
         let saved_pin = std::env::var_os("T9_MODELS_PIN_DIR");
         std::env::set_var("T9_MODELS_PIN_DIR", &pin_dir);
         // A canary OPENCODE* key in the TEST process env: the scrub
@@ -5441,7 +5439,8 @@ mod rig1_unit_tests {
             project: rust.root.join("project"),
         };
         let port_cmd = rust.command(Path::new("/bin/true"));
-        let ref_cmd = rust.command_ref(&stage, Path::new("/bin/true"));        for (label, cmd) in [("port", port_cmd), ("ref", ref_cmd)] {
+        let ref_cmd = rust.command_ref(&stage, Path::new("/bin/true"));
+        for (label, cmd) in [("port", port_cmd), ("ref", ref_cmd)] {
             let env: Vec<(String, String)> = cmd
                 .get_envs()
                 .filter_map(|(key, value)| {
@@ -5566,9 +5565,11 @@ mod rig2_unit_tests {
             assert_eq!(rc, 0, "the test must hold shard {shard}");
             held.push(file);
         }
-        let (_guard, shard, waited_ms) =
-            acquire_lane_lock(&dir, 4, std::process::id() + 1_000);
-        assert_eq!(shard, 0, "the first FREE shard is 0 (the scan starts at 0; shards 1 and 3 are held)");
+        let (_guard, shard, waited_ms) = acquire_lane_lock(&dir, 4, std::process::id() + 1_000);
+        assert_eq!(
+            shard, 0,
+            "the first FREE shard is 0 (the scan starts at 0; shards 1 and 3 are held)"
+        );
         assert_eq!(waited_ms, 0, "a free shard is taken without waiting");
         drop(held);
     }
@@ -5619,7 +5620,8 @@ mod rig2_unit_tests {
     /// the pin fresh), so the legs below pin the validation and the
     /// use-time re-check without the network.
     fn g825_fixture(tag: &str, body: &[u8]) -> (PathBuf, Sweep) {
-        let pin_dir = Path::new("/tmp/opencode").join(format!("t9-rig2-g825{tag}-{}", std::process::id()));
+        let pin_dir =
+            Path::new("/tmp/opencode").join(format!("t9-rig2-g825{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&pin_dir);
         std::fs::create_dir_all(&pin_dir).expect("pin dir");
         let file = pin_dir.join("api.json");
@@ -5637,7 +5639,8 @@ mod rig2_unit_tests {
     #[test]
     fn g825_non_json_body_fails_the_stage() {
         let _proxy = EnvGuard::arm("https_proxy", Some("http://127.0.0.1:1"));
-        let (pin_dir, _sweep) = g825_fixture("a", format!("not json at all {}", "n".repeat(1100)).as_bytes());
+        let (pin_dir, _sweep) =
+            g825_fixture("a", format!("not json at all {}", "n".repeat(1100)).as_bytes());
         let _knob = EnvGuard::arm("T9_MODELS_PIN_DIR", Some(pin_dir.to_str().unwrap()));
         let outcome = std::panic::catch_unwind(stage_models_catalog);
         assert!(
@@ -5742,10 +5745,7 @@ mod rig2_unit_tests {
             message.contains("expected sha256 ebeaf56f"),
             "the refusal names the expected digest: {message}"
         );
-        assert!(
-            message.contains("got "),
-            "the refusal names the actual digest: {message}"
-        );
+        assert!(message.contains("got "), "the refusal names the actual digest: {message}");
         // The good bytes pass.
         let genuine = dir.join("rg-good");
         std::fs::write(&genuine, "x".repeat(64)).expect("body");
@@ -5756,8 +5756,7 @@ mod rig2_unit_tests {
     /// mapping names (the fetch refuses unverified bytes otherwise).
     #[test]
     fn g827_digest_table_covers_this_platform() {
-        let (asset, _extension) =
-            rg_release_asset().expect("this platform must have an asset row");
+        let (asset, _extension) = rg_release_asset().expect("this platform must have an asset row");
         assert!(
             RG_PIN_SHA256.iter().any(|(name, _, _)| *name == asset),
             "the asset {asset} must carry its digest row"
@@ -5795,7 +5794,10 @@ mod rig2_unit_tests {
         let block = rig_block();
         assert_eq!(block["rg"]["source"], "pin");
         assert_eq!(block["rg"]["pin"]["path"], "/pin/rg");
-        assert_eq!(block["rg"]["pin"]["sha256"], "ebeaf56f8a25e102e9419933423738b3a2a613a444fd749d695e15eba53f71f2");
+        assert_eq!(
+            block["rg"]["pin"]["sha256"],
+            "ebeaf56f8a25e102e9419933423738b3a2a613a444fd749d695e15eba53f71f2"
+        );
         assert_eq!(block["rg"]["port"]["path"], "/port/rg");
         assert_eq!(block["rg"]["ref"]["path"], "/ref/rg");
         assert_eq!(block["catalog"]["bytes"], 6_900_761);
@@ -5832,7 +5834,7 @@ mod rig2_unit_tests {
         );
         assert_rig_pins();
         // A fallback (no opt-out): the assertion fires.
-        record_rg_fallback("fetch unavailable".into());
+        record_rg_fallback("fetch unavailable");
         let caught = std::panic::catch_unwind(assert_rig_pins);
         assert!(
             caught.is_err(),
@@ -5848,12 +5850,12 @@ mod rig2_unit_tests {
     /// gate's (the old reports carried nothing).
     #[test]
     fn g892_knobs_distinguish_two_exports() {
-        let _knob = EnvGuard::arm("T9_PACE", Some("instant"));
+        let knob = EnvGuard::arm("T9_PACE", Some("instant"));
         let first = rig_knobs();
-        drop(_knob);
-        let _knob = EnvGuard::arm("T9_PACE", Some("slow"));
+        drop(knob);
+        let knob = EnvGuard::arm("T9_PACE", Some("slow"));
         let second = rig_knobs();
-        drop(_knob);
+        drop(knob);
         assert_eq!(first["T9_PACE"], "instant");
         assert_eq!(second["T9_PACE"], "slow");
         assert_ne!(first["T9_PACE"], second["T9_PACE"]);
@@ -5909,12 +5911,15 @@ mod rig2_unit_tests {
             entry: PathBuf::from("/nonexistent/entry.ts"),
             project: rust.root.join("project"),
         };
-        for cmd in [rust.command(Path::new("/bin/true")), rust.command_ref(&stage, Path::new("/bin/true"))]
+        for cmd in
+            [rust.command(Path::new("/bin/true")), rust.command_ref(&stage, Path::new("/bin/true"))]
         {
             let env: std::collections::BTreeMap<String, String> = cmd
                 .get_envs()
                 .filter_map(|(key, value)| {
-                    value.map(|v| (key.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+                    value.map(|v| {
+                        (key.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())
+                    })
                 })
                 .collect();
             assert!(env.contains_key("PATH"), "PATH reaches the end (exec + resolution)");
@@ -5936,20 +5941,17 @@ mod rig2_unit_tests {
     /// and the ref band 50000-60000 both sat INSIDE the range.
     #[test]
     fn g845_bands_sit_below_the_ephemeral_range() {
-        let text =
-            std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").expect("proc");
+        let text = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").expect("proc");
         let mut parts = text.split_whitespace();
         let low: u32 = parts.next().unwrap().parse().expect("the range's low end");
         let (rust_band, ref_band) = service_port_bands();
         assert!(
             rust_band.1 <= low,
-            "the rust band {:?} must sit strictly below the ephemeral low end {low}",
-            rust_band
+            "the rust band {rust_band:?} must sit strictly below the ephemeral low end {low}"
         );
         assert!(
             ref_band.1 <= low,
-            "the ref band {:?} must sit strictly below the ephemeral low end {low}",
-            ref_band
+            "the ref band {ref_band:?} must sit strictly below the ephemeral low end {low}"
         );
         assert!(rust_band.1 <= ref_band.0, "the ends stay disjoint");
         assert!(rust_band.0 >= 1024 && ref_band.0 >= 1024, "never dip into the reserved floor");
@@ -6000,13 +6002,13 @@ mod rig2_unit_tests {
             };
             let bind_rc = libc::bind(
                 fd,
-                &src_addr as *const libc::sockaddr_in as *const libc::sockaddr,
+                (&raw const src_addr).cast::<libc::sockaddr>(),
                 std::mem::size_of::<libc::sockaddr_in>() as u32,
             );
             assert_eq!(bind_rc, 0, "bind the source port {victim_port}");
             let connect_rc = libc::connect(
                 fd,
-                &dst_addr as *const libc::sockaddr_in as *const libc::sockaddr,
+                (&raw const dst_addr).cast::<libc::sockaddr>(),
                 std::mem::size_of::<libc::sockaddr_in>() as u32,
             );
             assert_eq!(connect_rc, 0, "connect with the explicit source port");
@@ -6021,10 +6023,7 @@ mod rig2_unit_tests {
             // The owner report names the holder: ESTABLISHED, this
             // process, its cmdline.
             let report = port_owner_report(victim_port);
-            assert!(
-                report.contains("ESTABLISHED"),
-                "the report names the socket state: {report}"
-            );
+            assert!(report.contains("ESTABLISHED"), "the report names the socket state: {report}");
             assert!(
                 report.contains(&format!("pid {}", std::process::id())),
                 "the report names the owning pid: {report}"
@@ -6076,10 +6075,7 @@ mod rig2_unit_tests {
         // Without a pin the mirror walks bundled/PATH — the report
         // says what it found, or none (the end would download).
         let fallback = port_rg_resolution(None);
-        let known = fallback
-            .path
-            .as_ref()
-            .is_some_and(|path| path.ends_with("/rg"));
+        let known = fallback.path.as_ref().is_some_and(|path| path.ends_with("/rg"));
         assert!(
             known || fallback.path.is_none(),
             "the mirror reports a PATH/bundled rg or none — never a guess: {:?}",
@@ -6105,21 +6101,15 @@ mod rig2_unit_tests {
             entry: PathBuf::from("/nonexistent/entry.ts"),
             project: rust.root.join("project"),
         };
-        let ref_env: Vec<(String, String)> = rust
-            .env_ref(&stage)
-            .into_iter()
-            .filter(|(key, _)| key == "CI")
-            .collect();
+        let ref_env: Vec<(String, String)> =
+            rust.env_ref(&stage).into_iter().filter(|(key, _)| key == "CI").collect();
         assert_eq!(
             ref_env,
             vec![("CI".to_owned(), "1".to_owned())],
             "the ref children carry CI=1 (Bun's TTY progress off)"
         );
-        let port_env: Vec<(String, String)> = rust
-            .env()
-            .into_iter()
-            .filter(|(key, _)| key == "CI")
-            .collect();
+        let port_env: Vec<(String, String)> =
+            rust.env().into_iter().filter(|(key, _)| key == "CI").collect();
         assert!(
             port_env.is_empty(),
             "the port side must NOT carry CI (its permission-prompt gate reads it)"
@@ -6148,7 +6138,8 @@ mod rig2_unit_tests {
         assert_eq!(dir_mode, 0o555, "the staged ROOT dir is 0555 (the doc's promise)");
         assert_eq!(sub_mode, 0o555, "every staged dir is 0555 (the doc's promise)");
         let file_mode =
-            std::fs::metadata(target.join("a.txt")).expect("staged file").permissions().mode() & 0o777;
+            std::fs::metadata(target.join("a.txt")).expect("staged file").permissions().mode()
+                & 0o777;
         assert_eq!(file_mode, 0o444, "the staged files stay 0444");
         // The writable confounder keeps 0755/0644.
         let writable_target = root.join("staged-w");
