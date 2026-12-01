@@ -374,6 +374,7 @@ mod g461_ref_port_tests {
 
     /// Mirror of the deterministic hashed base in `Sandbox::ref_service_port`
     /// (G-845: the base is hashed into the DERIVED ref band).
+    #[allow(clippy::cast_possible_truncation)] // the band cap is < 65536 by construction
     fn hashed_base(root: &Path) -> u16 {
         use std::hash::{Hash, Hasher};
         let (band_low, band_high) = ref_service_band();
