@@ -280,8 +280,8 @@ fn stage_real_omos(tag: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)
 }
 
 /// G-860: the ONE exact version this test runs — the newest release
-/// line that supports the 2.0.24 host (3.0.8 requires `opencode
-/// >=2.3.0` and its setup throws `OpenCode <version> is unsupported`).
+/// line that supports the 2.0.24 host (3.0.8 requires `opencode >=2.3.0`
+/// and its setup throws `OpenCode <version> is unsupported`).
 const OMOS_PINNED_VERSION: &str = "3.0.3";
 
 /// The staged `OC_OMOS_ROOT` or NOTHING (G-860: the live-cache branch
@@ -474,6 +474,38 @@ impl Drop for ForeignSocket {
     }
 }
 
+use realchain_harness::{
+    capture_settled_pair, default_pace, dump_grid, export_grid_diff, export_survey, normalize_grid,
+    plugin_lane_skip_reason, ref_lane_skip_reason, ref_service_stop, ref_stage, ref_tui_spawn,
+    sandbox, service_start, service_stop, stage_plugins, Gateway, ManagedServer, RefStage, Sandbox,
+    TuiProcess,
+};
+
+/// The paired leg's geometry — the w13-omo rig's wide shape (the pane
+/// docks in-session at 160 cols).
+const G808_COLS: u16 = 160;
+const G808_ROWS: u16 = 36;
+
+/// One end's per-observation flags — the presence survey's rows.
+struct G808End {
+    wordmark: bool,
+    loaded: bool,
+    replied: bool,
+    section: bool,
+}
+
+/// The paired rig: both ends' sandboxes, both services, both TUIs —
+/// torn down by the leg in its declared order.
+struct G808Rig {
+    gateway: Gateway,
+    rust: Sandbox,
+    refbox: Sandbox,
+    stage: RefStage,
+    server: ManagedServer,
+    rust_tui: TuiProcess,
+    ref_tui: TuiProcess,
+}
+
 /// THE PAIRED LEG (G-808, lane stab2): the same plugin
 /// (oh-my-opencode-slim, the pinned payload version) staged on BOTH
 /// ends, booted with a foreign `/tmp/code-<uuid>` IDE socket present —
@@ -491,11 +523,6 @@ impl Drop for ForeignSocket {
 #[test]
 #[ignore = "the foreign socket is machine-global (/tmp): run solo, never beside other plugin legs (G-808)"]
 fn g808_foreign_socket_paired_leg() {
-    use realchain_harness::{
-        capture_settled_pair, default_pace, dump_grid, export_grid_diff, export_survey,
-        normalize_grid, plugin_lane_skip_reason, ref_lane_skip_reason, ref_service_stop, ref_stage,
-        ref_tui_spawn, sandbox, service_start, service_stop, stage_plugins, Gateway, TuiProcess,
-    };
     if let Some(reason) = ref_lane_skip_reason() {
         eprintln!("paired leg skipped: no reference lane: {reason}");
         return;
@@ -504,7 +531,7 @@ fn g808_foreign_socket_paired_leg() {
         eprintln!("paired leg skipped: no pinned plugin payload: {reason}");
         return;
     }
-    let _lane = realchain_harness::lane_lock();
+    let lane = realchain_harness::lane_lock();
     // The CONTROL knob: `OC_STAB2_G808_NO_SOCKET=1` runs the identical
     // leg WITHOUT the foreign socket (the paired comparison's other
     // half — the cause attribution needs both runs).
@@ -515,14 +542,31 @@ fn g808_foreign_socket_paired_leg() {
     } else {
         eprintln!("g808 paired leg: CONTROL run (no foreign socket)");
     }
+    let mut rig = g808_stage_rigs();
+    let _ = &rig.server.url; // the service guard's handle (held until the teardown)
+    let (rust_end, ref_end) = g808_drive(&mut rig, control);
+    let scenario = if control { "stab2-g808-ctl" } else { "stab2-g808" };
+    g808_export_frames(&rig, scenario, control, &rust_end, &ref_end);
+    g808_snapshot_logs(&rig.rust, &rig.refbox);
+    // The rig teardown (the TUIs, the services, the sandbox trees).
+    rig.rust_tui.shutdown(Duration::from_secs(10));
+    rig.ref_tui.shutdown(Duration::from_secs(10));
+    ref_service_stop(&rig.refbox, &rig.stage);
+    service_stop(&rig.rust);
+    drop(rig.gateway);
+    drop(lane);
+    drop(socket);
+}
 
-    const COLS: u16 = 160;
-    const ROWS: u16 = 36;
+/// Stage the paired rig: both sandboxes, the PINNED plugin on BOTH
+/// ends (G-860's pin: 3.0.3 — the version that supports the 2.0.24
+/// host; 3.0.8+ refuses it), both configs (including the port TUI's
+/// own-root copy), the omo plugin config pin, the ref stage and both
+/// services, both TUIs.
+fn g808_stage_rigs() -> G808Rig {
     let gateway = Gateway::spawn_paced("stab2-g808", None, &default_pace());
     let rust = sandbox("stab2-g808", gateway.port);
     let refbox = sandbox("stab2-g808ref", gateway.port);
-    // The PINNED version on BOTH ends (G-860's pin: 3.0.3 — the
-    // version that supports the 2.0.24 host; 3.0.8+ refuses it).
     let rust_specs = stage_plugins(&rust, false);
     let ref_specs = stage_plugins(&refbox, true);
     assert_eq!(rust_specs, ref_specs, "both ends must carry the SAME plugin specs");
@@ -532,7 +576,7 @@ fn g808_foreign_socket_paired_leg() {
     // The PORT's TUI-side plugin discovery reads its OWN global root
     // (`<xdg-config>/opencode-rust/opencode.json` — plugin_boot.rs's
     // `discover_config_files`), not the v2 root the port's server
-    // reads (`write_config` above); the ref's TUI reads the same
+    // reads (`write_config_ext` above); the ref's TUI reads the same
     // global root as the ref's server. Without this copy the port's
     // TUI companion never boots in a rig at all (the control leg
     // proved it: empty tui.log, no section, socket or not).
@@ -552,9 +596,7 @@ fn g808_foreign_socket_paired_leg() {
         rust.root.join("xdg-config/opencode"),
         refbox.root.join("xdg-config/opencode"),
         refbox.root.join("home/.config/opencode"),
-    ]
-    .into_iter()
-    {
+    ] {
         std::fs::create_dir_all(&dirs).expect("plugin config dir");
         std::fs::write(
             dirs.join("oh-my-opencode-slim.json"),
@@ -566,25 +608,32 @@ fn g808_foreign_socket_paired_leg() {
     let stage = ref_stage(&refbox);
     ref_service_stop(&refbox, &stage);
     let server = service_start(&rust);
-    let _ = &server.url;
-    let mut rust_tui = TuiProcess::spawn(&rust, COLS, ROWS);
-    let mut ref_tui = ref_tui_spawn(&refbox, &stage, COLS, ROWS);
+    let rust_tui = TuiProcess::spawn(&rust, G808_COLS, G808_ROWS);
+    let ref_tui = ref_tui_spawn(&refbox, &stage, G808_COLS, G808_ROWS);
+    G808Rig { gateway, rust, refbox, stage, server, rust_tui, ref_tui }
+}
 
-    // Boot: generous windows — the plugin's config-watcher walk of the
-    // machine's /tmp runs beside the boot on BOTH ends (the walk is
-    // the mechanism under test, so the load it brings is in scope).
-    let wait_screen = |tui: &TuiProcess, needle: &str, secs: u64| {
-        let deadline = std::time::Instant::now() + Duration::from_secs(secs);
-        while std::time::Instant::now() < deadline {
-            if tui.screen_text().contains(needle) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(150));
+/// Poll a TUI's settled screen for `needle` until the deadline.
+fn g808_wait_screen(tui: &TuiProcess, needle: &str, secs: u64) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    while std::time::Instant::now() < deadline {
+        if tui.screen_text().contains(needle) {
+            return true;
         }
-        false
-    };
-    let rust_wordmark = wait_screen(&rust_tui, "█▀▀█", 60);
-    let ref_wordmark = wait_screen(&ref_tui, "█▀▀█", 90);
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    false
+}
+
+/// Drive both ends through the boot ladder — the wordmark, the
+/// plugin-loaded composer, one seeded turn, the OMO-Slim section — and
+/// record every flag (the survey's rows). Generous windows: the
+/// plugin's config-watcher walk of the machine's /tmp runs beside the
+/// boot on BOTH ends (the walk is the mechanism under test, so the
+/// load it brings is in scope).
+fn g808_drive(rig: &mut G808Rig, control: bool) -> (G808End, G808End) {
+    let rust_wordmark = g808_wait_screen(&rig.rust_tui, "█▀▀█", 60);
+    let ref_wordmark = g808_wait_screen(&rig.ref_tui, "█▀▀█", 90);
     eprintln!(
         "g808 paired leg: wordmark rust={rust_wordmark} ref={ref_wordmark} (the ref lives/dies \
          under the socket is itself evidence)"
@@ -592,34 +641,60 @@ fn g808_foreign_socket_paired_leg() {
     // The plugin-loaded face (both ends): the composer's agent row
     // flips from the base `Build ·` to the omo plugin's
     // `Orchestrator ·` (the w13-omo needle family).
-    let rust_loaded = wait_screen(&rust_tui, "Orchestrator ·", 45);
-    let ref_loaded = wait_screen(&ref_tui, "Orchestrator ·", 45);
+    let rust_loaded = g808_wait_screen(&rig.rust_tui, "Orchestrator ·", 45);
+    let ref_loaded = g808_wait_screen(&rig.ref_tui, "Orchestrator ·", 45);
     eprintln!("g808 paired leg: plugin loaded rust={rust_loaded} ref={ref_loaded}");
     // Enter a session on each end (the pane docks in-session at 160
     // cols) — the seeded reply is the turn.
-    let rust_from = rust_tui.raw_len();
-    let ref_from = ref_tui.raw_len();
-    rust_tui.write(b"hello\r");
-    ref_tui.write(b"hello\r");
+    let rust_from = rig.rust_tui.raw_len();
+    let ref_from = rig.ref_tui.raw_len();
+    rig.rust_tui.write(b"hello\r");
+    rig.ref_tui.write(b"hello\r");
     let rust_replied =
-        rust_tui.wait_for(b"REALCHAIN-REPLAY-OK", rust_from, Duration::from_secs(45));
-    let ref_replied = ref_tui.wait_for(b"REALCHAIN-REPLAY-OK", ref_from, Duration::from_secs(60));
+        rig.rust_tui.wait_for(b"REALCHAIN-REPLAY-OK", rust_from, Duration::from_secs(45));
+    let ref_replied =
+        rig.ref_tui.wait_for(b"REALCHAIN-REPLAY-OK", ref_from, Duration::from_secs(60));
     eprintln!("g808 paired leg: reply rust={rust_replied} ref={ref_replied}");
     // THE QUESTION (G-808): does each end's sidebar section still
     // materialise under the foreign socket? Export-only — the per-end
     // verdicts ride the survey, judgment belongs to the controller.
-    let rust_section = wait_screen(&rust_tui, "OMO-Slim", 40);
-    let ref_section = wait_screen(&ref_tui, "OMO-Slim", 40);
+    let rust_section = g808_wait_screen(&rig.rust_tui, "OMO-Slim", 40);
+    let ref_section = g808_wait_screen(&rig.ref_tui, "OMO-Slim", 40);
     eprintln!(
-        "g808 paired leg: OMO-Slim section rust={rust_section} ref={ref_section} (foreign \
-         socket present: {})",
-        socket.as_ref().map_or("<control: none>", |s| s.path.to_str().unwrap_or("?"))
+        "g808 paired leg: OMO-Slim section rust={rust_section} ref={ref_section} ({})",
+        if control { "control: no foreign socket" } else { "foreign socket present" }
     );
-    // The two frames, exported for the controller's adjudication.
-    let scenario = if control { "stab2-g808-ctl" } else { "stab2-g808" };
-    let (ref_raw, rust_raw) = capture_settled_pair(&ref_tui, &rust_tui);
-    let roots =
-        [refbox.root.to_string_lossy().into_owned(), rust.root.to_string_lossy().into_owned()];
+    (
+        G808End {
+            wordmark: rust_wordmark,
+            loaded: rust_loaded,
+            replied: rust_replied,
+            section: rust_section,
+        },
+        G808End {
+            wordmark: ref_wordmark,
+            loaded: ref_loaded,
+            replied: ref_replied,
+            section: ref_section,
+        },
+    )
+}
+
+/// Export the two frames (per-end grid dumps + a paired diff + the
+/// per-end presence survey) — the paired verdict's evidence, left for
+/// the controller's adjudication.
+fn g808_export_frames(
+    rig: &G808Rig,
+    scenario: &str,
+    control: bool,
+    rust_end: &G808End,
+    ref_end: &G808End,
+) {
+    let (ref_raw, rust_raw) = capture_settled_pair(&rig.ref_tui, &rig.rust_tui);
+    let roots = [
+        rig.refbox.root.to_string_lossy().into_owned(),
+        rig.rust.root.to_string_lossy().into_owned(),
+    ];
     let refs: Vec<&str> = roots.iter().map(String::as_str).collect();
     let normalize = |grid: &str| normalize_grid(grid, &refs);
     let ref_grid = normalize(&ref_raw);
@@ -631,21 +706,32 @@ fn g808_foreign_socket_paired_leg() {
         scenario,
         if control { "control-presence" } else { "foreign-socket-presence" },
         &[
-            ("rust wordmark under the foreign socket (G-808)", 1, u64::from(rust_wordmark)),
-            ("ref wordmark under the foreign socket (G-808)", 1, u64::from(ref_wordmark)),
-            ("rust plugin loaded under the foreign socket (G-808)", 1, u64::from(rust_loaded)),
-            ("ref plugin loaded under the foreign socket (G-808)", 1, u64::from(ref_loaded)),
-            ("rust turn reply under the foreign socket (G-808)", 1, u64::from(rust_replied)),
-            ("ref turn reply under the foreign socket (G-808)", 1, u64::from(ref_replied)),
-            ("rust OMO-Slim section under the foreign socket (G-808)", 1, u64::from(rust_section)),
-            ("ref OMO-Slim section under the foreign socket (G-808)", 1, u64::from(ref_section)),
+            ("rust wordmark under the foreign socket (G-808)", 1, u64::from(rust_end.wordmark)),
+            ("ref wordmark under the foreign socket (G-808)", 1, u64::from(ref_end.wordmark)),
+            ("rust plugin loaded under the foreign socket (G-808)", 1, u64::from(rust_end.loaded)),
+            ("ref plugin loaded under the foreign socket (G-808)", 1, u64::from(ref_end.loaded)),
+            ("rust turn reply under the foreign socket (G-808)", 1, u64::from(rust_end.replied)),
+            ("ref turn reply under the foreign socket (G-808)", 1, u64::from(ref_end.replied)),
+            (
+                "rust OMO-Slim section under the foreign socket (G-808)",
+                1,
+                u64::from(rust_end.section),
+            ),
+            (
+                "ref OMO-Slim section under the foreign socket (G-808)",
+                1,
+                u64::from(ref_end.section),
+            ),
         ],
         None,
     );
-    // The log evidence: both ends' plugin-boot logs (the port's
-    // `<state>/tui.log` carries the `plugin-host: …` lines; the ref's
-    // own log tree carries its loader's) are snapshotted beside the
-    // frames BEFORE the rig sweep removes the sandbox trees.
+}
+
+/// Snapshot both ends' plugin-boot logs (the port's `<state>/tui.log`
+/// carries the `plugin-host: …` lines; the ref's own log tree carries
+/// its loader's) beside the frames — BEFORE the rig sweep removes the
+/// sandbox trees.
+fn g808_snapshot_logs(rust: &Sandbox, refbox: &Sandbox) {
     let evidence_dir = wt_logs();
     for (side, root) in [("port", &rust.root), ("ref", &refbox.root)] {
         let mut stack = vec![root.join("xdg-state"), root.join("xdg-data")];
@@ -655,11 +741,7 @@ fn g808_foreign_socket_paired_leg() {
                 let path = entry.path();
                 if path.is_dir() {
                     stack.push(path);
-                } else if path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".log"))
-                {
+                } else if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("log")) {
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("log");
                     let target = evidence_dir.join(format!("stab2-g808-{side}-{name}"));
                     let _ = std::fs::copy(&path, target);
@@ -667,14 +749,6 @@ fn g808_foreign_socket_paired_leg() {
             }
         }
     }
-    // The rig teardown (the TUIs, the services, the sandbox trees).
-    rust_tui.shutdown(Duration::from_secs(10));
-    ref_tui.shutdown(Duration::from_secs(10));
-    ref_service_stop(&refbox, &stage);
-    service_stop(&rust);
-    drop(gateway);
-    drop(_lane);
-    drop(socket);
 }
 
 /// `.test-logs` under the worktree root (the paired leg's evidence

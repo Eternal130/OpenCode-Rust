@@ -1100,7 +1100,7 @@ fn gen_action(rng: &mut StdRng) -> Action {
 
 // -- invariants + the run loop ------------------------------------------------
 
-fn exit_code_of(status: &std::process::ExitStatus) -> i32 {
+fn exit_code_of(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(-1)
 }
 
@@ -1110,11 +1110,11 @@ fn exit_code_of(status: &std::process::ExitStatus) -> i32 {
 /// so a death by OOM-kill/abort/segfault read as a bare `-1` in the
 /// chord's error and the driver's line, unattributable. Both
 /// reporting sites build their message through this helper.
-fn death_cause(status: &std::process::ExitStatus) -> String {
+fn death_cause(status: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
     if let Some(code) = status.code() {
         return format!("code {code}");
     }
-    use std::os::unix::process::ExitStatusExt;
     let signal = status.signal().unwrap_or(0);
     let core = if status.core_dumped() { ", core dumped" } else { "" };
     format!("signal {signal} ({}){core}", signal_name(signal))
@@ -1169,7 +1169,7 @@ fn g810_a_child_killed_by_signal_names_the_signal() {
             .spawn()
             .expect("spawn the killed child");
         let status = child.wait().expect("wait the killed child");
-        let cause = death_cause(&status);
+        let cause = death_cause(status);
         assert!(
             cause.contains(&format!("signal {signal}")) && cause.contains(name),
             "a death by {name} must name the signal (number + name), got: {cause:?}"
@@ -1222,7 +1222,7 @@ async fn fuzz_one(seed: u64, keys: usize) -> Result<(), String> {
         match pty.exit_status() {
             None => {}
             Some(status) => {
-                let code = exit_code_of(&status);
+                let code = exit_code_of(status);
                 let capture = pty.capture();
                 let panicked = capture.windows(8).any(|w| w == b"panicked");
                 if code != 0 || panicked || exitish_window > 3 {
@@ -1230,7 +1230,7 @@ async fn fuzz_one(seed: u64, keys: usize) -> Result<(), String> {
                     // signal (number + name + the core-dump flag) that
                     // killed the child; never the folded `-1` alone.
                     let why = if code != 0 {
-                        format!("exited with {}", death_cause(&status))
+                        format!("exited with {}", death_cause(status))
                     } else if panicked {
                         "output contains a panic".to_owned()
                     } else {
@@ -1528,7 +1528,7 @@ fn exit_protocol(pty: &mut FuzzPty) -> Result<(), String> {
             Some(status) if status.code() == Some(0) => return Ok(()),
             // G-810: a death by signal reports the signal (number +
             // name + the core-dump flag), not the folded `-1`.
-            Some(status) => return Err(format!("exit chord exited with {}", death_cause(&status))),
+            Some(status) => return Err(format!("exit chord exited with {}", death_cause(status))),
             None => std::thread::sleep(Duration::from_millis(50)),
         }
     }
