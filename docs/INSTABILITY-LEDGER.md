@@ -137,13 +137,25 @@ prescription at the time, not the tree's current budget.
 
 ### geom160_wide_pair / w13_g_longline_pair / w13_perm_always_pair — booked (three-element entries in the book §2.2#4)
 
+Disposition (stab2, 2026-12-02 — what became of each of the three):
+`w13_perm_always_pair` → G-598, the transcription snapshot race, CLOSED by lane stw13
+(2026-11-29, `1ca1ee61`); `geom160_wide_pair` → G-599, CLOSED by lane hr599 (the
+capture-point items; the home state's footer phases attributed to the rig's root
+asymmetry and the capture phase); `w13_g_longline_pair` → G-809, CLOSED by lane stab2
+(2026-12-02) on the no-recurrence evidence — 30 four-way replays beside three realchain
+rigs + 20 solo runs, every run `--retries 0`, 50/50 green, zero TRY lines (the one va5
+sighting never recurred). The RL-1 task-exhaustion attribution below held for none of
+the three.
+
 Shapes on disk: `TRY 1 FAIL [3.657s]/[4.617s] geom160_wide_pair`,
 `TRY 1 FAIL [6.021s] w13_g_longline_pair`,
 `TRY 1 FAIL [127.262s] w13_perm_always_pair` (retry-passed rounds in
 `oc-tui-20261122-195833-gate.log` family). Dominant underlying mechanism
 per RL-1: daemon spawn EAGAIN / never-registered under battery
-concurrency. Plan: re-triage after RL-1's TasksMax lever — several of
-these may retire as RL-1 duplicates rather than genuine timing flakes.
+concurrency. [stab2, 2026-12-02: the trio's RL-1 attribution was the
+working theory at the time — each of the three later got its own cause
+(the disposition block above); the paragraph stays as the historical
+record.]
 
 ---
 
