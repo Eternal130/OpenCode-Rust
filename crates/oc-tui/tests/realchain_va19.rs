@@ -218,8 +218,10 @@ fn wait_both_screens(
 /// landed, and nothing on record reconstructed what each end's screen
 /// held. Every poll lands in `trace`; every ~2 s an end still missing
 /// the needle also dumps its current screen into the trace. The trace
-/// is written to `.test-logs/v19rn-polls-<pid>.log` by the caller.
+/// is written by the caller (v19rn: `.test-logs/v19rn-polls-<pid>.log`;
+/// v19sa: `.test-logs/v19sa-polls-<pid>.log`).
 fn wait_both_screens_traced(
+    tag: &str,
     rust_tui: &TuiProcess,
     ref_tui: &TuiProcess,
     needle: &str,
@@ -245,7 +247,7 @@ fn wait_both_screens_traced(
         let elapsed = start.elapsed().as_millis();
         let _ = writeln!(
             trace,
-            "[v19rn poll] +{elapsed:>6}ms needle={needle:?} rust={} ref={}",
+            "[{tag} poll] +{elapsed:>6}ms needle={needle:?} rust={} ref={}",
             yn(rust_ok),
             yn(ref_ok)
         );
@@ -254,13 +256,13 @@ fn wait_both_screens_traced(
             if !rust_ok && Instant::now() <= rust_deadline {
                 let _ = write!(
                     trace,
-                    "[v19rn screen rust] +{elapsed}ms:\n{}\n",
+                    "[{tag} screen rust] +{elapsed}ms:\n{}\n",
                     rust_tui.screen_text()
                 );
             }
             if !ref_ok && Instant::now() <= ref_deadline {
                 let _ =
-                    write!(trace, "[v19rn screen ref] +{elapsed}ms:\n{}\n", ref_tui.screen_text());
+                    write!(trace, "[{tag} screen ref] +{elapsed}ms:\n{}\n", ref_tui.screen_text());
             }
         }
         if rust_ok && ref_ok {
@@ -504,12 +506,18 @@ fn v19sa_select_action_reset_pair() {
     boot_both(&mut rig);
     hello_turn(&mut rig);
     // Open the Sessions dialog (footer actions carry delete/rename).
+    // G-823's sibling re-gate (stab2 round 2): the OLD gate waited for
+    // TITLE_TEXT — AMBIENT, the tab strip behind the dialog has carried
+    // it since the hello turn, so the wait returned vacuously at its
+    // first poll and the \t below could land before the dialog mounted
+    // (the prove probe: the ambient needle hit at the +0ms FIRST poll
+    // on both ends; the dialog's chrome only at +52ms). The dialog's
+    // OWN chrome — the "rename ctrl+r" action-hint row — gates the key
+    // on BOTH ends now; the rust end's open+fill is still absorbed by
+    // its capture's 10s poll cap.
     rig.write_both(b"\x18l");
-    let ref_open = rig.ref_tui.wait_for_screen(TITLE_TEXT, Duration::from_secs(10));
-    // The TITLE needle is the ref dialog's own row — the transition
-    // is proven landed; the rust end's open+fill is absorbed by its
-    // capture's 10s poll cap (the serial settle(2) this replaces was
-    // approximation padding).
+    let (rust_open, ref_open) =
+        wait_both_screens(&rig.rust_tui, &rig.ref_tui, "rename ctrl+r", 10, 10);
     export_state(&rig, "v19sa", "open");
     // Arm 1: tab focuses the footer action row; TYPING a filter char
     // resets the action focus back to the list (G-493's set_filter
@@ -538,9 +546,27 @@ fn v19sa_select_action_reset_pair() {
     rig.write_both(b"\x1b");
     settle(1); // the dialog/route back-out repaint
     rig.write_both(b"\x18l");
-    let ref_reopen = rig.ref_tui.wait_for_screen(TITLE_TEXT, Duration::from_secs(10));
-    // Same as the first open: the needle proves the ref's reopen; the
-    // rust end's reopen+fill rides its capture's poll cap.
+    // Same re-gate for the REOPEN, TRACED (the call made here): the
+    // reopen lands mid-flow — after arm 1's filter/submit/back-out
+    // interactions — so a recurrence needs the per-poll screen
+    // reconstruction to attribute which end held which frame; the
+    // first open rides the settled post-hello frame, where a plain
+    // miss is already attributable from the grids.
+    let mut reopen_trace = String::new();
+    let (rust_reopen, ref_reopen) = wait_both_screens_traced(
+        "v19sa",
+        &rig.rust_tui,
+        &rig.ref_tui,
+        "rename ctrl+r",
+        10,
+        10,
+        &mut reopen_trace,
+    );
+    let trace_path =
+        wt_root().join(".test-logs").join(format!("v19sa-polls-{}.log", std::process::id()));
+    std::fs::create_dir_all(trace_path.parent().expect("log dir")).expect("create log dir");
+    std::fs::write(&trace_path, &reopen_trace).expect("write the v19sa poll trace");
+    eprintln!("v19sa poll trace: {}", trace_path.display());
     rig.write_both(b"\t");
     settle(1); // the footer-action focus repaint
     export_state(&rig, "v19sa", "tab2");
@@ -551,9 +577,11 @@ fn v19sa_select_action_reset_pair() {
     settle(3); // the row submit's navigation effect (as arm 1)
     export_state(&rig, "v19sa", "tabdownenter");
     assert!(
-        ref_open && ref_reopen,
-        "VA19 sa rig RED: the sessions dialog never opened on ref (open={ref_open} \
-         reopen={ref_reopen})"
+        rust_open && ref_open && rust_reopen && ref_reopen,
+        "VA19 sa rig RED: the sessions dialog never opened (open rust={rust_open} \
+         ref={ref_open} reopen rust={rust_reopen} ref={ref_reopen}); the traced reopen \
+         poll: {}",
+        trace_path.display()
     );
     drop(rig);
 }
@@ -591,8 +619,15 @@ fn v19rn_rename_success_pair() {
     // what, at which poll).
     let mut trace = String::new();
     rig.write_both(b"\x12"); // ctrl+r
-    let (rust_rename, ref_rename) =
-        wait_both_screens_traced(&rig.rust_tui, &rig.ref_tui, "Rename session", 10, 10, &mut trace);
+    let (rust_rename, ref_rename) = wait_both_screens_traced(
+        "v19rn",
+        &rig.rust_tui,
+        &rig.ref_tui,
+        "Rename session",
+        10,
+        10,
+        &mut trace,
+    );
     let trace_path =
         wt_root().join(".test-logs").join(format!("v19rn-polls-{}.log", std::process::id()));
     std::fs::create_dir_all(trace_path.parent().expect("log dir")).expect("create log dir");
