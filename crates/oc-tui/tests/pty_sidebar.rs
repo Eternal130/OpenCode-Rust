@@ -508,8 +508,16 @@ fn g808_foreign_socket_paired_leg() {
         return;
     }
     let _lane = realchain_harness::lane_lock();
-    let socket = ForeignSocket::bind();
-    eprintln!("g808 paired leg: foreign socket at {}", socket.path.display());
+    // The CONTROL knob: `OC_STAB2_G808_NO_SOCKET=1` runs the identical
+    // leg WITHOUT the foreign socket (the paired comparison's other
+    // half — the cause attribution needs both runs).
+    let control = std::env::var("OC_STAB2_G808_NO_SOCKET").ok().as_deref() == Some("1");
+    let socket = if control { None } else { Some(ForeignSocket::bind()) };
+    if let Some(socket) = &socket {
+        eprintln!("g808 paired leg: foreign socket at {}", socket.path.display());
+    } else {
+        eprintln!("g808 paired leg: CONTROL run (no foreign socket)");
+    }
 
     const COLS: u16 = 160;
     const ROWS: u16 = 36;
@@ -524,6 +532,20 @@ fn g808_foreign_socket_paired_leg() {
     let specs: Vec<&str> = rust_specs.iter().map(String::as_str).collect();
     rust.write_config_ext(&[], "replay/claude-opus-4-7", &specs);
     refbox.write_ref_config_ext(&[], "replay/claude-opus-4-7", &specs);
+    // The PORT's TUI-side plugin discovery reads its OWN global root
+    // (`<xdg-config>/opencode-rust/opencode.json` — plugin_boot.rs's
+    // `discover_config_files`), not the v2 root the port's server
+    // reads (`write_config` above); the ref's TUI reads the same
+    // global root as the ref's server. Without this copy the port's
+    // TUI companion never boots in a rig at all (the control leg
+    // proved it: empty tui.log, no section, socket or not).
+    let tui_root = rust.root.join("xdg-config/opencode-rust");
+    std::fs::create_dir_all(&tui_root).expect("tui config dir");
+    std::fs::copy(
+        rust.root.join("home/.config/opencode/opencode.json"),
+        tui_root.join("opencode.json"),
+    )
+    .expect("copy the config to the port TUI's own root");
     // The w13-omo rig's G-455③ pin: the plugin's builtin REMOTE MCP
     // set is pinned to the deterministic half (`context7` disabled
     // through the plugin's OWN config file) so the boot's network
@@ -593,9 +615,10 @@ fn g808_foreign_socket_paired_leg() {
     eprintln!(
         "g808 paired leg: OMO-Slim section rust={rust_section} ref={ref_section} (foreign \
          socket present: {})",
-        socket.path.display()
+        socket.as_ref().map_or("<control: none>", |s| s.path.to_str().unwrap_or("?"))
     );
     // The two frames, exported for the controller's adjudication.
+    let scenario = if control { "stab2-g808-ctl" } else { "stab2-g808" };
     let (ref_raw, rust_raw) = capture_settled_pair(&ref_tui, &rust_tui);
     let roots = [
         refbox.root.to_string_lossy().into_owned(),
@@ -605,12 +628,12 @@ fn g808_foreign_socket_paired_leg() {
     let normalize = |grid: &str| normalize_grid(grid, &refs);
     let ref_grid = normalize(&ref_raw);
     let rust_grid = normalize(&rust_raw);
-    dump_grid("stab2-g808-foreign-socket-ref", &ref_grid);
-    dump_grid("stab2-g808-foreign-socket-rust", &rust_grid);
-    export_grid_diff("stab2-g808", "foreign-socket", &ref_grid, &rust_grid);
+    dump_grid(&format!("{scenario}-foreign-socket-ref"), &ref_grid);
+    dump_grid(&format!("{scenario}-foreign-socket-rust"), &rust_grid);
+    export_grid_diff(scenario, "foreign-socket", &ref_grid, &rust_grid);
     export_survey(
-        "stab2-g808",
-        "foreign-socket-presence",
+        scenario,
+        if control { "control-presence" } else { "foreign-socket-presence" },
         &[
             ("rust wordmark under the foreign socket (G-808)", 1, u64::from(rust_wordmark)),
             ("ref wordmark under the foreign socket (G-808)", 1, u64::from(ref_wordmark)),
