@@ -174,8 +174,10 @@ fn pty_sidebar_plugin_section_renders_through_the_host() {
 /// package's server entry, the host auto-loads the `./tui` companion
 /// (`dist/tui2.js`) whose `tui(api)` registers the `sidebar_content`
 /// slot, and the bridge's materialize lands the section as native
-/// rows. Stages the REAL install (`OC_OMOS_ROOT`/`OC_OMOS_DEPS` or the
-/// live cache — skips without either or bun).
+/// rows. Stages the REAL install from the STAGED ROOT or nothing
+/// (G-860: `OC_OMOS_ROOT` — the live-cache branch is gone; locally a
+/// printed skip without it, CI §12.3's pinned staging step is the
+/// real run).
 #[test]
 fn pty_sidebar_real_omos_sections_render() {
     let Some((sandbox, entry)) = stage_real_omos("sidebar-omos") else {
