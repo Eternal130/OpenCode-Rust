@@ -771,6 +771,13 @@ jobs:
       # vt_plugin_sidebar reads the scan-lane fixed path
       # /tmp/opencode/scanab/omos-npm/stamp-full/... (no env seam exists —
       # staging at that literal path is the only way it runs on CI).
+      # G-860: ONE exact version that supports the 2.0.24 host —
+      # oh-my-opencode-slim@latest took whatever was newest and 3.0.8+
+      # refuses hosts older than 2.3.0 (the plugin's setup throws
+      # "OpenCode <version> is unsupported"), which red the §12.3 job
+      # on CI run 46426899543. The test asserts the pin (any other
+      # version fails it); the refusal itself is class ② — the
+      # reference is refused the same way (it reports 2.0.24 too).
       - name: Stage the real oh-my-opencode-slim (omo-slim flagship)
         run: |
           set -euo pipefail
@@ -778,10 +785,12 @@ jobs:
           mkdir -p "$ROOT"
           cd "$ROOT"
           echo '{"name":"omos-stage","private":true}' > package.json
-          bun add oh-my-opencode-slim@latest
+          bun add oh-my-opencode-slim@3.0.3
           test -d node_modules/oh-my-opencode-slim/dist/server
           test -f node_modules/oh-my-opencode-slim/package.json
-          echo "staged real omo-slim install at $ROOT"
+          STAGED_VERSION=$(grep -o '"version": *"[^"]*"' node_modules/oh-my-opencode-slim/package.json | head -1 | cut -d'"' -f4)
+          echo "staged real omo-slim install at $ROOT (pinned version: ${STAGED_VERSION})"
+          test "$STAGED_VERSION" = "3.0.3"
 
       # PTY-family binaries serialized in ONE invocation (ci.yml pattern:
       # --profile pty, test-threads=1; spawn-contention class).
@@ -789,7 +798,10 @@ jobs:
       # pty_sidebar_real_omos_sections_render), pty_form x2,
       # pty_permission x4, vt_plugin_sidebar x1.
       - name: §12.3 PTY set (serialized; real omo-slim sidebar, forms, permissions)
-        run: cargo nextest run --workspace --locked --profile pty -E 'binary(pty_sidebar) or binary(pty_form) or binary(pty_permission) or binary(vt_plugin_sidebar)'
+        # G-860: --no-fail-fast — one red leg must not silently un-run
+        # the rest of the serialized set (run 46426899543 left 6/15
+        # tests not run when the omo-slim leg went red).
+        run: cargo nextest run --workspace --locked --profile pty --no-fail-fast -E 'binary(pty_sidebar) or binary(pty_form) or binary(pty_permission) or binary(vt_plugin_sidebar)'
         env:
           OC_OMOS_ROOT: /tmp/opencode/scanab/omos-npm/stamp-full/node_modules/oh-my-opencode-slim
           OC_OMOS_DEPS: /tmp/opencode/scanab/omos-npm/stamp-full/node_modules

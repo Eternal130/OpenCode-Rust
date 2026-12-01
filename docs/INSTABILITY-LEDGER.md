@@ -34,15 +34,19 @@ OS can't spawn worker thread: Resource temporarily unavailable (os error 11)
 ```
 
 Attribution: `os error 11 (EAGAIN)` on thread/fork = the dev-gate
-cgroup's `TasksMax=512` (`tools/dev-gate.sh:139`) is exhausted while 3-4
-realchain legs coexist (each leg = gateway python + rust daemon + rust
-TUI + bun TUI + bun daemon + plugin-host buns). This single mechanism
-explains a large share of the realchain first-attempt reds
+cgroup's `TasksMax` is exhausted while 3-4 realchain legs coexist
+(each leg = gateway python + rust daemon + rust TUI + bun TUI + bun
+daemon + plugin-host buns). This single mechanism explains a large
+share of the realchain first-attempt reds
 (geom160/w13/pair family "never registered" failures across rounds).
 
-Plan: raise the battery-run TasksMax (or run the battery outside the
-512-task scope). Controller decision required — `tools/dev-gate.sh` is
-the shared single-entry gate; not changed unilaterally in va8.
+RESOLVED 2026-11-23 (`85475cc2`, owner ruling): the gate now carries
+`TasksMax=2048` (`tools/dev-gate.sh:166`) — the 512 figure above is
+the historical observation, not the current state; the battery and
+the merge gate also adopted `T9_LANE_SHARDS=4` in the same ruling.
+G-808's flagship pair was later re-attributed (the RL-3 entry below),
+and w13_perm_always_pair's trio attribution fell to G-598 — see the
+trio section for what became of each.
 
 ### RL-3 — oc-plugin-host flagship_sidebar ×2: /tmp/code-* IDE-socket interference (environmental, deterministic)
 
@@ -125,15 +129,41 @@ scripted loss fire after an explicit handshake rather than the first
 idle tick). Not whitelisted — stays on the watchlist until the budget
 fix lands.
 
-### geom160_wide_pair / w13_g_longline_pair / w13_perm_always_pair — booked (three-element entries in the book §2.2#4)
+RESOLVED 2026-11-24 (va10, `1e316c4d` + the RL-T5 retirement below):
+the budget landed as `drive_with_budget(&url, Duration::from_secs(40),
+…)` (`crates/oc-tui/tests/pty_core_interactions.rs:1254`) with the
+explicit-handshake loss trigger — the 60 s figure above was the
+prescription at the time, not the tree's current budget.
+
+### geom160_wide_pair / w13_g_longline_pair / w13_perm_always_pair — booked (three-element entries in the book §2.2#4) — all three DISPOSED, see the Disposition below (2026-12-02)
+
+Disposition (stab2, 2026-12-02 — what became of each of the three):
+`w13_perm_always_pair` → G-598, the transcription snapshot race, CLOSED by lane stw13
+(2026-11-29, `1ca1ee61`); `geom160_wide_pair` → G-599, CLOSED by lane stw13 (items (i)+(ii) — the capture
+points and the geom `home`/`home0` captures) and lane hr599 (items (iii)+(iv) — the
+census's remaining sites; the home state's footer phases attributed to the rig's root
+asymmetry and the capture phase); `w13_g_longline_pair` → G-809, CLOSED by lane stab2
+(2026-12-02) on the no-recurrence evidence — 30 four-way replays beside three realchain
+rigs + 20 solo runs, every run `--retries 0`, 50/50 green, zero TRY lines (the one va5
+sighting never recurred). None of the three is on the book's flake whitelist today
+(stab2 round 3, 2026-12-02, read from the book's line 25): `w13_perm_always_pair`
+was REMOVED 2026-11-29 (its three sightings were G-598's transcription-snapshot
+race — a product defect, not a benign flake; recurrence = regression),
+`geom160_wide_pair` sits on the OBSERVATION watchlist (evidence insufficient,
+retained — its home-state footer phases went to G-599), and `w13_g_longline_pair`
+never entered any list (its single sighting had no G number until G-809 was
+registered). The RL-1 task-exhaustion attribution below held for none of
+the three.
 
 Shapes on disk: `TRY 1 FAIL [3.657s]/[4.617s] geom160_wide_pair`,
 `TRY 1 FAIL [6.021s] w13_g_longline_pair`,
 `TRY 1 FAIL [127.262s] w13_perm_always_pair` (retry-passed rounds in
 `oc-tui-20261122-195833-gate.log` family). Dominant underlying mechanism
 per RL-1: daemon spawn EAGAIN / never-registered under battery
-concurrency. Plan: re-triage after RL-1's TasksMax lever — several of
-these may retire as RL-1 duplicates rather than genuine timing flakes.
+concurrency. [stab2, 2026-12-02: the trio's RL-1 attribution was the
+working theory at the time — each of the three later got its own cause
+(the disposition block above); the paragraph stays as the historical
+record.]
 
 ---
 
@@ -166,7 +196,12 @@ watchlist entry is retired by this split (log
 `oc-cli::pty_fuzz pty_fuzz_smoke` = **325.18s** in the va7 merge gate —
 29% of the entire oc-cli family's summed time, one test. Booked as a
 flake; also the top T4 speedup target (cap/tune fuzz iterations).
-Plan: split out of this ledger once tuned.
+[stab2, 2026-12-02: the split this paragraph still called a plan is
+the RESOLVED paragraph above it — `8aa25240` (va9) split the test into
+`pty_fuzz_smoke_seed1/2/3`; the shape this family's watchlist entry
+carries (`exit chord exited with code -1`) is a death-by-signal folded
+into `-1`, addressed by G-810. The 325.18 s figure is the historical
+pre-split observation.]
 
 ### PTY_LANE_SHARDS soak (va9, T1) — NEGATIVE, keep default off
 
@@ -176,6 +211,15 @@ Baseline unset: 193.3s, 0 TRY1 reds. With the shard flock, the flock
 serializes concurrent nextest test processes sharing a shard, roughly
 doubling per-test wall and tripping the vt_hover_sweep internal
 timeouts (these tests own a 60 s slow-timeout band):
+
+[stab2, 2026-12-02: the flock-inflation attribution in this paragraph
+was WITHDRAWN by the va10 round's root-cause correction below (its
+item 1) — the SHARDS=2/3 hard reds were libtest's 60-second warning
+bytes entering the PTY stream + the full-grid clone polling starving
+the app's render thread, NOT flock wall inflation; see the va10
+section. The owner ruling of 2026-11-24 stands: `PTY_LANE_SHARDS`
+stays default-off PERMANENTLY with a single nextest run (AGENTS.md's
+realchain paragraph names the permanent default).]
 
 | tier | round | wall | outcome |
 |---|---|---|---|
@@ -261,6 +305,10 @@ include lane_lock flock wait).
    uses a 60 s outer budget (its internal wait bands 5+20+20+30 s sum
    past the historical 25 s cap). 10× consecutive --exact runs green.
    Removal from the observation list pending controller check.
+   [stab2, 2026-12-02: the budget on the tree is 40 s since `1e316c4d`
+   (`crates/oc-tui/tests/pty_core_interactions.rs:1254`) — the 60 s
+   above was the va10 value; the item stays retired, the disposition
+   corrected to what the tree carries.]
 
 4. **Verification.** Family ×4 green (74.3 s wall each, was ~110 s);
    SHARDS=2 contention probe ×3: 11/11 PASS (last two runs zero

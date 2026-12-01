@@ -211,6 +211,68 @@ fn wait_both_screens(
     })
 }
 
+/// G-823 (stab2): the rename wait with each end's screen polls
+/// CAPTURED — the runner's failing first tries (CI runs 46353281852,
+/// 46471176613, 46567101295) showed one end each missing the dialog's
+/// needle inside the ten-second window while the rename itself later
+/// landed, and nothing on record reconstructed what each end's screen
+/// held. Every poll lands in `trace`; every ~2 s an end still missing
+/// the needle also dumps its current screen into the trace. The trace
+/// is written by the caller (v19rn: `.test-logs/v19rn-polls-<pid>.log`;
+/// v19sa: `.test-logs/v19sa-polls-<pid>.log`).
+fn wait_both_screens_traced(
+    tag: &str,
+    rust_tui: &TuiProcess,
+    ref_tui: &TuiProcess,
+    needle: &str,
+    rust_secs: u64,
+    ref_secs: u64,
+    trace: &mut String,
+) -> (bool, bool) {
+    use std::fmt::Write as _;
+    let start = Instant::now();
+    let rust_deadline = start + Duration::from_secs(rust_secs);
+    let ref_deadline = start + Duration::from_secs(ref_secs);
+    let mut rust_ok = false;
+    let mut ref_ok = false;
+    let mut last_dump = start;
+    let yn = |ok: bool| if ok { "hit" } else { "miss" };
+    while Instant::now() < rust_deadline.max(ref_deadline) {
+        if !rust_ok && Instant::now() <= rust_deadline {
+            rust_ok = rust_tui.screen_text().contains(needle);
+        }
+        if !ref_ok && Instant::now() <= ref_deadline {
+            ref_ok = ref_tui.screen_text().contains(needle);
+        }
+        let elapsed = start.elapsed().as_millis();
+        let _ = writeln!(
+            trace,
+            "[{tag} poll] +{elapsed:>6}ms needle={needle:?} rust={} ref={}",
+            yn(rust_ok),
+            yn(ref_ok)
+        );
+        if start.duration_since(last_dump) >= Duration::from_secs(2) {
+            last_dump = Instant::now();
+            if !rust_ok && Instant::now() <= rust_deadline {
+                let _ = write!(
+                    trace,
+                    "[{tag} screen rust] +{elapsed}ms:\n{}\n",
+                    rust_tui.screen_text()
+                );
+            }
+            if !ref_ok && Instant::now() <= ref_deadline {
+                let _ =
+                    write!(trace, "[{tag} screen ref] +{elapsed}ms:\n{}\n", ref_tui.screen_text());
+            }
+        }
+        if rust_ok && ref_ok {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    (rust_ok, ref_ok)
+}
+
 fn v19_rig(tag: &str) -> V19Rig {
     let lane = lane_lock();
     let gateway = Gateway::spawn_paced(tag, None, &default_pace());
@@ -444,12 +506,18 @@ fn v19sa_select_action_reset_pair() {
     boot_both(&mut rig);
     hello_turn(&mut rig);
     // Open the Sessions dialog (footer actions carry delete/rename).
+    // G-823's sibling re-gate (stab2 round 2): the OLD gate waited for
+    // TITLE_TEXT — AMBIENT, the tab strip behind the dialog has carried
+    // it since the hello turn, so the wait returned vacuously at its
+    // first poll and the \t below could land before the dialog mounted
+    // (the prove probe: the ambient needle hit at the +0ms FIRST poll
+    // on both ends; the dialog's chrome only at +52ms). The dialog's
+    // OWN chrome — the "rename ctrl+r" action-hint row — gates the key
+    // on BOTH ends now; the rust end's open+fill is still absorbed by
+    // its capture's 10s poll cap.
     rig.write_both(b"\x18l");
-    let ref_open = rig.ref_tui.wait_for_screen(TITLE_TEXT, Duration::from_secs(10));
-    // The TITLE needle is the ref dialog's own row — the transition
-    // is proven landed; the rust end's open+fill is absorbed by its
-    // capture's 10s poll cap (the serial settle(2) this replaces was
-    // approximation padding).
+    let (rust_open, ref_open) =
+        wait_both_screens(&rig.rust_tui, &rig.ref_tui, "rename ctrl+r", 10, 10);
     export_state(&rig, "v19sa", "open");
     // Arm 1: tab focuses the footer action row; TYPING a filter char
     // resets the action focus back to the list (G-493's set_filter
@@ -478,9 +546,36 @@ fn v19sa_select_action_reset_pair() {
     rig.write_both(b"\x1b");
     settle(1); // the dialog/route back-out repaint
     rig.write_both(b"\x18l");
-    let ref_reopen = rig.ref_tui.wait_for_screen(TITLE_TEXT, Duration::from_secs(10));
-    // Same as the first open: the needle proves the ref's reopen; the
-    // rust end's reopen+fill rides its capture's poll cap.
+    // Same re-gate for the REOPEN, TRACED (the call made here): the
+    // reopen lands mid-flow — after arm 1's filter/submit/back-out
+    // interactions — so a recurrence needs the per-poll screen
+    // reconstruction to attribute which end held which frame; the
+    // first open rides the settled post-hello frame, where a plain
+    // miss is already attributable from the grids.
+    let mut reopen_trace = String::new();
+    let (rust_reopen, ref_reopen) = wait_both_screens_traced(
+        "v19sa",
+        &rig.rust_tui,
+        &rig.ref_tui,
+        "rename ctrl+r",
+        10,
+        10,
+        &mut reopen_trace,
+    );
+    let trace_path =
+        wt_root().join(".test-logs").join(format!("v19sa-polls-{}.log", std::process::id()));
+    // C6 (stab2 round 3): the poll trace is DIAGNOSTICS — best-effort.
+    // The path derives from the compile-time `wt_root()` (raw
+    // CARGO_MANIFEST_DIR), so a binary compiled in a since-deleted
+    // worktree would either resurrect the directory or FAIL the test
+    // for a trace's sake (the book's deleted-worktree pitfall).
+    if let Err(error) = std::fs::create_dir_all(trace_path.parent().expect("log dir"))
+        .and_then(|()| std::fs::write(&trace_path, &reopen_trace))
+    {
+        eprintln!("v19sa poll trace UNWRITABLE (diagnostics only, not a failure): {error}");
+    } else {
+        eprintln!("v19sa poll trace: {}", trace_path.display());
+    }
     rig.write_both(b"\t");
     settle(1); // the footer-action focus repaint
     export_state(&rig, "v19sa", "tab2");
@@ -491,9 +586,11 @@ fn v19sa_select_action_reset_pair() {
     settle(3); // the row submit's navigation effect (as arm 1)
     export_state(&rig, "v19sa", "tabdownenter");
     assert!(
-        ref_open && ref_reopen,
-        "VA19 sa rig RED: the sessions dialog never opened on ref (open={ref_open} \
-         reopen={ref_reopen})"
+        rust_open && ref_open && rust_reopen && ref_reopen,
+        "VA19 sa rig RED: the sessions dialog never opened (open rust={rust_open} \
+         ref={ref_open} reopen rust={rust_reopen} ref={ref_reopen}); the traced reopen \
+         poll: {}",
+        trace_path.display()
     );
     drop(rig);
 }
@@ -508,18 +605,52 @@ fn v19rn_rename_success_pair() {
     let mut rig = v19_rig("v19rn");
     boot_both(&mut rig);
     hello_turn(&mut rig);
-    // Open the Sessions dialog, ctrl+r on the selected row → the
-    // rename prompt (prefilled with the current title).
+    // G-823 (stab2): the dialog-open gate is the dialog's OWN chrome —
+    // the old TITLE_TEXT needle is AMBIENT (the tab strip behind the
+    // dialog has carried it since the hello turn, so the wait returned
+    // vacuously at its first poll) and ctrl+r could land before the
+    // dialog mounted: under runner load both keys batch into one input
+    // read on either end and the rename dialog never opens — the three
+    // red runs' shape (one end each try in 46471176613/46567101295,
+    // both ends in 46353281852; the failure-phase grids show the ref
+    // sitting in "Sessions for project" while the rust end shows
+    // "Rename session", and the rename landing LATE past the window).
+    // "rename ctrl+r" is the dialog's action-hint row on BOTH ends.
     rig.write_both(b"\x18l");
-    let ref_open = rig.ref_tui.wait_for_screen(TITLE_TEXT, Duration::from_secs(10));
-    // The needle proves the ref dialog's row; the rust end's open+fill
-    // rides its capture's 10s poll cap (the serial settle(2) this
-    // replaces was approximation padding).
+    let (rust_listed, ref_listed) =
+        wait_both_screens(&rig.rust_tui, &rig.ref_tui, "rename ctrl+r", 10, 10);
+    // ctrl+r on the SELECTED row → the rename prompt (prefilled with
+    // the current title).
     // slow-audit fix A: the rename-dialog legs run CONCURRENTLY (the
     // serial two-line form paid the rust leg on top of the ref's).
+    // G-823: the wait is TRACED — every poll lands in the trace file,
+    // so a recurrence carries its own reconstruction (which end held
+    // what, at which poll).
+    let mut trace = String::new();
     rig.write_both(b"\x12"); // ctrl+r
-    let (rust_rename, ref_rename) =
-        wait_both_screens(&rig.rust_tui, &rig.ref_tui, "Rename session", 10, 10);
+    let (rust_rename, ref_rename) = wait_both_screens_traced(
+        "v19rn",
+        &rig.rust_tui,
+        &rig.ref_tui,
+        "Rename session",
+        10,
+        10,
+        &mut trace,
+    );
+    let trace_path =
+        wt_root().join(".test-logs").join(format!("v19rn-polls-{}.log", std::process::id()));
+    // C6 (stab2 round 3): the poll trace is DIAGNOSTICS — best-effort.
+    // The path derives from the compile-time `wt_root()` (raw
+    // CARGO_MANIFEST_DIR), so a binary compiled in a since-deleted
+    // worktree would either resurrect the directory or FAIL the test
+    // for a trace's sake (the book's deleted-worktree pitfall).
+    if let Err(error) = std::fs::create_dir_all(trace_path.parent().expect("log dir"))
+        .and_then(|()| std::fs::write(&trace_path, &trace))
+    {
+        eprintln!("v19rn poll trace UNWRITABLE (diagnostics only, not a failure): {error}");
+    } else {
+        eprintln!("v19rn poll trace: {}", trace_path.display());
+    }
     settle(1); // the prompt's prefill repaint
     export_state(&rig, "v19rn", "open");
     // Type the suffix (the input carries the current title): the new
@@ -545,9 +676,10 @@ fn v19rn_rename_success_pair() {
     // relisted dialog rides its capture's poll cap.
     export_state(&rig, "v19rn", "list-after");
     assert!(
-        ref_open && ref_rename && rust_rename && ref_relist,
-        "VA19 rn rig RED: open={ref_open} rename(ref)={ref_rename} rename(rust)={rust_rename} \
-         relist={ref_relist}"
+        rust_listed && ref_listed && ref_rename && rust_rename && ref_relist,
+        "VA19 rn rig RED: listed(rust)={rust_listed} listed(ref)={ref_listed} \
+         rename(ref)={ref_rename} rename(rust)={rust_rename} relist={ref_relist}; poll trace: \
+         {trace_path:?}"
     );
     drop(rig);
 }

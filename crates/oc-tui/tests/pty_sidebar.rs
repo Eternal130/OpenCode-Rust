@@ -174,8 +174,31 @@ fn pty_sidebar_plugin_section_renders_through_the_host() {
 /// package's server entry, the host auto-loads the `./tui` companion
 /// (`dist/tui2.js`) whose `tui(api)` registers the `sidebar_content`
 /// slot, and the bridge's materialize lands the section as native
-/// rows. Stages the REAL install (`OC_OMOS_ROOT`/`OC_OMOS_DEPS` or the
-/// live cache — skips without either or bun).
+/// rows. Stages the REAL install from the STAGED ROOT or nothing
+/// (G-860: `OC_OMOS_ROOT` — the live-cache branch is gone; locally a
+/// printed skip without it, CI §12.3's pinned staging step is the
+/// real run).
+/// The driver leg of [`pty_sidebar_real_omos_sections_render`]: the
+/// home wordmark, the first session, the real plugin's OMO-Slim
+/// section (header + roster), then the exit chord.
+fn drive_omos_sections(driver: &mut HarnessHandle) -> Result<(), String> {
+    if !driver.wait_for(WORDMARK, Duration::from_secs(20)) {
+        return Err("the home wordmark never rendered".to_owned());
+    }
+    open_first_session(driver, b"Alpha")?;
+    // The REAL plugin's section: the header row carries the
+    // "OMO-Slim" title and the roster's agent rows follow.
+    let header = wait_pane(driver, "OMO-Slim", Duration::from_secs(25))
+        .ok_or_else(|| "the OMO-Slim section header never rendered".to_owned())?;
+    let roster = wait_pane(driver, "explorer", Duration::from_secs(5))
+        .ok_or_else(|| "the agent roster never rendered".to_owned())?;
+    if roster <= header {
+        return Err(format!("the roster ({roster}) must sit under the header ({header})"));
+    }
+    let from = driver.raw_len();
+    assert_exit_ack(driver, from).map_err(|error| format!("teardown: {error}"))
+}
+
 #[test]
 fn pty_sidebar_real_omos_sections_render() {
     let Some((sandbox, entry)) = stage_real_omos("sidebar-omos") else {
@@ -199,36 +222,76 @@ fn pty_sidebar_real_omos_sections_render() {
     let harness = LiveHarness::attach(160, 30);
     let mut driver = harness.handle();
     let span = std::thread::spawn(move || -> Result<(), String> {
-        if !driver.wait_for(WORDMARK, Duration::from_secs(20)) {
-            return Err("the home wordmark never rendered".to_owned());
+        let result = drive_omos_sections(&mut driver);
+        if result.is_err() {
+            // G-860(c): a driver failure used to strand the in-process
+            // TUI (the driver's early Err skips its own exit chord, so
+            // the app never exited and the run thread burned its full
+            // 60 s budget). Best-effort the exit chord here so the TUI
+            // exits promptly on the FAILURE path — the PASS path (which
+            // ends in its own assert_exit_ack inside the driver body)
+            // is byte-identical in sequence and timing.
+            let from = driver.raw_len();
+            if let Err(error) = assert_exit_ack(&mut driver, from) {
+                eprintln!(
+                    "pty_sidebar_real_omos_sections_render: the best-effort exit chord failed: {error}"
+                );
+            }
         }
-        open_first_session(&mut driver, b"Alpha")?;
-        // The REAL plugin's section: the header row carries the
-        // "OMO-Slim" title and the roster's agent rows follow.
-        let header = wait_pane(&driver, "OMO-Slim", Duration::from_secs(25))
-            .ok_or_else(|| "the OMO-Slim section header never rendered".to_owned())?;
-        let roster = wait_pane(&driver, "explorer", Duration::from_secs(5))
-            .ok_or_else(|| "the agent roster never rendered".to_owned())?;
-        if roster <= header {
-            return Err(format!("the roster ({roster}) must sit under the header ({header})"));
-        }
-        let from = driver.raw_len();
-        assert_exit_ack(&mut driver, from).map_err(|error| format!("teardown: {error}"))?;
-        Ok(())
+        result
     });
     let url = fake.url.clone();
     let teardown = std::thread::spawn(move || run_tui(&url, 160, 30, Duration::from_secs(60)));
     let result = span.join().expect("driver thread");
-    teardown.join().expect("run thread");
+    // G-860(c), the truth of this report: the eprintln below goes to
+    // fd 2. With the closure's best-effort exit chord the TUI (and its
+    // stderr redirect) has ALREADY ended by the time the driver thread
+    // joins, so the print reaches nextest's capture too; if the chord
+    // fails, the redirect still owns fd 2 while the run thread lives
+    // and the print lands only in the sandbox tui.log — which the
+    // runtime-gates §12.3 job does not upload. The REASON therefore
+    // always rides the final panic: the run thread is joined WITHOUT
+    // expect (its outcome is kept), and the panic names the driver's
+    // reason and how the run thread ended. The exit chord also ends
+    // the TUI promptly on failure, so the run thread no longer burns
+    // its 60 s budget waiting for a deadline that already elapsed.
+    if let Err(reason) = &result {
+        eprintln!("pty_sidebar_real_omos_sections_render: the driver failed: {reason}");
+    }
+    let run_outcome = teardown.join();
     std::env::remove_var("OPENCODE_CONFIG");
     drop(harness);
-    result.expect("the real plugin's sidebar sections render");
+    let run_note = match &run_outcome {
+        Ok(()) => "the run thread exited cleanly".to_owned(),
+        Err(_) => "the run thread panicked".to_owned(),
+    };
+    result.unwrap_or_else(|reason| {
+        panic!("the real plugin's sidebar sections render ({run_note}): {reason}")
+    });
 }
 
 /// Stage the real oh-my-opencode-slim install (package + the hoisted
-/// deps the bundled entries import) into a PTY sandbox.
+/// deps the bundled entries import) into a PTY sandbox. G-860: the
+/// package under test is the STAGED ROOT or nothing — the
+/// cache-following branch is gone (`@latest` took whatever was newest
+/// and 3.0.8+ refuses hosts older than 2.3.0 while this port reports
+/// 2.0.24), and any version other than the pin FAILS the test naming
+/// both versions (never a silent skip, never a wrong-version pass).
 fn stage_real_omos(tag: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let source = omos_source()?;
+    let package = std::fs::read_to_string(source.join("package.json")).expect("package.json");
+    let staged = package
+        .split("\"version\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').nth(1))
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(
+        staged, OMOS_PINNED_VERSION,
+        "the staged oh-my-opencode-slim is {staged:?}, the pinned version is \
+         {OMOS_PINNED_VERSION:?} — 3.0.8+ refuses hosts older than 2.3.0 (this port reports \
+         2.0.24), so the test refuses to run anything but the pin (G-860)"
+    );
     let sandbox = sandbox_env(tag);
     let node_modules = sandbox.join("plugins").join("node_modules");
     let package = node_modules.join("oh-my-opencode-slim");
@@ -251,27 +314,18 @@ fn stage_real_omos(tag: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)
     Some((sandbox, entry))
 }
 
-/// The live omo-slim install (read-only) or the staged `OC_OMOS_ROOT`.
+/// G-860: the ONE exact version this test runs — the newest release
+/// line that supports the 2.0.24 host (3.0.8 requires `opencode >=2.3.0`
+/// and its setup throws `OpenCode <version> is unsupported`).
+const OMOS_PINNED_VERSION: &str = "3.0.3";
+
+/// The staged `OC_OMOS_ROOT` or NOTHING (G-860: the live-cache branch
+/// is gone — `oh-my-opencode-slim@latest` followed the registry and
+/// CI run 46426899543 caught 3.0.8's refusal; the package under test
+/// is the staged root or nothing).
 fn omos_source() -> Option<std::path::PathBuf> {
-    if let Ok(root) = std::env::var("OC_OMOS_ROOT") {
-        let root = std::path::PathBuf::from(root);
-        return root.join("dist/server/index.js").is_file().then_some(root);
-    }
-    let cache_root = std::env::var("XDG_CACHE_HOME")
-        .unwrap_or_else(|_| std::env::var("HOME").map(|h| h + "/.cache").unwrap_or_default());
-    let base = std::path::Path::new(&cache_root).join("opencode/npm/oh-my-opencode-slim@latest");
-    let mut stamps: Vec<std::path::PathBuf> = std::fs::read_dir(base)
-        .ok()?
-        .filter_map(std::result::Result::ok)
-        .filter(|entry| entry.path().is_dir())
-        .map(|entry| entry.path())
-        .collect();
-    stamps.sort();
-    stamps
-        .into_iter()
-        .rev()
-        .map(|stamp| stamp.join("node_modules").join("oh-my-opencode-slim"))
-        .find(|root| root.join("dist/server/index.js").is_file())
+    let root = std::path::PathBuf::from(std::env::var("OC_OMOS_ROOT").ok()?);
+    root.join("dist/server/index.js").is_file().then_some(root)
 }
 
 fn copy_tree(source: &std::path::Path, destination: &std::path::Path) {
@@ -415,4 +469,331 @@ fn pty_sidebar_overlay_cycle_solid_path() {
     teardown.join().expect("run thread");
     drop(harness);
     result.expect("the overlay cycle");
+}
+
+// ---------------------------------------------------------------------------
+// G-808 (lane stab2) — the paired leg: the same pinned plugin under the
+// same foreign IDE socket on BOTH ends.
+// ---------------------------------------------------------------------------
+
+#[path = "realchain_harness.rs"]
+mod realchain_harness;
+
+/// A stray foreign IDE socket of our own (`/tmp/code-<uuid>`, the VS
+/// Code remote server's shape): bound + listening while the guard
+/// lives, the file removed on drop (a panic path included). The
+/// plugin's v2 config watcher walks the project-config ancestors (the
+/// v2 host flavor: every directory up to `/`) through bun's `fs.watch`,
+/// which opens every entry it enumerates — an `open(2)` on this socket
+/// answers ENXIO, the ledger's RL-3 line.
+struct ForeignSocket {
+    path: std::path::PathBuf,
+    _listener: std::os::unix::net::UnixListener,
+}
+
+impl ForeignSocket {
+    fn bind() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.subsec_nanos());
+        let path = std::path::PathBuf::from(format!("/tmp/code-{}-{nanos}", std::process::id()));
+        let listener =
+            std::os::unix::net::UnixListener::bind(&path).expect("bind the stray socket");
+        Self { path, _listener: listener }
+    }
+}
+
+impl Drop for ForeignSocket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+use realchain_harness::{
+    capture_settled_pair, default_pace, dump_grid, export_grid_diff, export_survey, normalize_grid,
+    plugin_lane_skip_reason, ref_lane_skip_reason, ref_service_stop, ref_stage, ref_tui_spawn,
+    sandbox, service_start, service_stop, stage_plugins, Gateway, ManagedServer, RefStage, Sandbox,
+    TuiProcess,
+};
+
+/// The paired leg's geometry — the w13-omo rig's wide shape (the pane
+/// docks in-session at 160 cols).
+const G808_COLS: u16 = 160;
+const G808_ROWS: u16 = 36;
+
+/// One end's per-observation flags — the presence survey's rows.
+#[allow(clippy::struct_excessive_bools)] // the four flags mirror the survey's four rows
+struct G808End {
+    wordmark: bool,
+    loaded: bool,
+    replied: bool,
+    section: bool,
+}
+
+/// The paired rig: both ends' sandboxes, both services, both TUIs —
+/// torn down by the leg in its declared order.
+struct G808Rig {
+    gateway: Gateway,
+    rust: Sandbox,
+    refbox: Sandbox,
+    stage: RefStage,
+    server: ManagedServer,
+    rust_tui: TuiProcess,
+    ref_tui: TuiProcess,
+}
+
+/// THE PAIRED LEG (G-808, lane stab2): the same plugin
+/// (oh-my-opencode-slim, the pinned payload version) staged on BOTH
+/// ends, booted with a foreign `/tmp/code-<uuid>` IDE socket present —
+/// does each end's sidebar section still materialise? The two frames
+/// are exported (per-end grid dumps + a paired diff + a per-end
+/// presence survey) and left for the controller's adjudication: the
+/// test asserts NOTHING about the comparison (W12 no-judgment) — the
+/// per-end verdicts ride the survey rows.
+///
+/// `#[ignore]`d: the socket is MACHINE-GLOBAL (`/tmp`) — running this
+/// leg beside the merge profile's or the sharded anchors' other plugin
+/// legs would red THEIR ref ends (the same walk opens the same
+/// socket). Run it SOLO:
+/// `cargo nextest run -p oc-tui --locked --run-ignored only -E 'test(g808_foreign_socket_paired_leg)'`
+#[test]
+#[ignore = "the foreign socket is machine-global (/tmp): run solo, never beside other plugin legs (G-808)"]
+fn g808_foreign_socket_paired_leg() {
+    if let Some(reason) = ref_lane_skip_reason() {
+        eprintln!("paired leg skipped: no reference lane: {reason}");
+        return;
+    }
+    if let Some(reason) = plugin_lane_skip_reason() {
+        eprintln!("paired leg skipped: no pinned plugin payload: {reason}");
+        return;
+    }
+    let lane = realchain_harness::lane_lock();
+    // The CONTROL knob: `OC_STAB2_G808_NO_SOCKET=1` runs the identical
+    // leg WITHOUT the foreign socket (the paired comparison's other
+    // half — the cause attribution needs both runs).
+    let control = std::env::var("OC_STAB2_G808_NO_SOCKET").ok().as_deref() == Some("1");
+    let socket = if control { None } else { Some(ForeignSocket::bind()) };
+    if let Some(socket) = &socket {
+        eprintln!("g808 paired leg: foreign socket at {}", socket.path.display());
+    } else {
+        eprintln!("g808 paired leg: CONTROL run (no foreign socket)");
+    }
+    let mut rig = g808_stage_rigs();
+    let _ = &rig.server.url; // the service guard's handle (held until the teardown)
+    let (rust_end, ref_end) = g808_drive(&mut rig, control);
+    let scenario = if control { "stab2-g808-ctl" } else { "stab2-g808" };
+    g808_export_frames(&rig, scenario, control, &rust_end, &ref_end);
+    g808_snapshot_logs(&rig.rust, &rig.refbox);
+    // The rig teardown (the TUIs, the services, the sandbox trees).
+    rig.rust_tui.shutdown(Duration::from_secs(10));
+    rig.ref_tui.shutdown(Duration::from_secs(10));
+    ref_service_stop(&rig.refbox, &rig.stage);
+    service_stop(&rig.rust);
+    drop(rig.gateway);
+    drop(lane);
+    drop(socket);
+}
+
+/// Stage the paired rig: both sandboxes, the PINNED plugin on BOTH
+/// ends (G-860's pin: 3.0.3 — the version that supports the 2.0.24
+/// host; 3.0.8+ refuses it), both configs (including the port TUI's
+/// own-root copy), the omo plugin config pin, the ref stage and both
+/// services, both TUIs.
+fn g808_stage_rigs() -> G808Rig {
+    let gateway = Gateway::spawn_paced("stab2-g808", None, &default_pace());
+    let rust = sandbox("stab2-g808", gateway.port);
+    let refbox = sandbox("stab2-g808ref", gateway.port);
+    let rust_specs = stage_plugins(&rust, false);
+    let ref_specs = stage_plugins(&refbox, true);
+    assert_eq!(rust_specs, ref_specs, "both ends must carry the SAME plugin specs");
+    let specs: Vec<&str> = rust_specs.iter().map(String::as_str).collect();
+    rust.write_config_ext(&[], "replay/claude-opus-4-7", &specs);
+    refbox.write_ref_config_ext(&[], "replay/claude-opus-4-7", &specs);
+    // The PORT's TUI-side plugin discovery reads its OWN global root
+    // (`<xdg-config>/opencode-rust/opencode.json` — plugin_boot.rs's
+    // `discover_config_files`), not the v2 root the port's server
+    // reads (`write_config_ext` above); the ref's TUI reads the same
+    // global root as the ref's server. Without this copy the port's
+    // TUI companion never boots in a rig at all (the control leg
+    // proved it: empty tui.log, no section, socket or not).
+    let tui_root = rust.root.join("xdg-config/opencode-rust");
+    std::fs::create_dir_all(&tui_root).expect("tui config dir");
+    std::fs::copy(
+        rust.root.join("home/.config/opencode/opencode.json"),
+        tui_root.join("opencode.json"),
+    )
+    .expect("copy the config to the port TUI's own root");
+    // The w13-omo rig's G-455③ pin: the plugin's builtin REMOTE MCP
+    // set is pinned to the deterministic half (`context7` disabled
+    // through the plugin's OWN config file) so the boot's network
+    // fetches stay deterministic on both ends.
+    for dirs in [
+        rust.root.join("home/.config/opencode"),
+        rust.root.join("xdg-config/opencode"),
+        refbox.root.join("xdg-config/opencode"),
+        refbox.root.join("home/.config/opencode"),
+    ] {
+        std::fs::create_dir_all(&dirs).expect("plugin config dir");
+        std::fs::write(
+            dirs.join("oh-my-opencode-slim.json"),
+            serde_json::to_string_pretty(&serde_json::json!({ "disabled_mcps": ["context7"] }))
+                .unwrap(),
+        )
+        .expect("write omo plugin config");
+    }
+    let stage = ref_stage(&refbox);
+    ref_service_stop(&refbox, &stage);
+    let server = service_start(&rust);
+    let rust_tui = TuiProcess::spawn(&rust, G808_COLS, G808_ROWS);
+    let ref_tui = ref_tui_spawn(&refbox, &stage, G808_COLS, G808_ROWS);
+    G808Rig { gateway, rust, refbox, stage, server, rust_tui, ref_tui }
+}
+
+/// Poll a TUI's settled screen for `needle` until the deadline.
+fn g808_wait_screen(tui: &TuiProcess, needle: &str, secs: u64) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    while std::time::Instant::now() < deadline {
+        if tui.screen_text().contains(needle) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    false
+}
+
+/// Drive both ends through the boot ladder — the wordmark, the
+/// plugin-loaded composer, one seeded turn, the OMO-Slim section — and
+/// record every flag (the survey's rows). Generous windows: the
+/// plugin's config-watcher walk of the machine's /tmp runs beside the
+/// boot on BOTH ends (the walk is the mechanism under test, so the
+/// load it brings is in scope).
+fn g808_drive(rig: &mut G808Rig, control: bool) -> (G808End, G808End) {
+    let rust_wordmark = g808_wait_screen(&rig.rust_tui, "█▀▀█", 60);
+    let ref_wordmark = g808_wait_screen(&rig.ref_tui, "█▀▀█", 90);
+    eprintln!(
+        "g808 paired leg: wordmark rust={rust_wordmark} ref={ref_wordmark} (the ref lives/dies \
+         under the socket is itself evidence)"
+    );
+    // The plugin-loaded face (both ends): the composer's agent row
+    // flips from the base `Build ·` to the omo plugin's
+    // `Orchestrator ·` (the w13-omo needle family).
+    let rust_loaded = g808_wait_screen(&rig.rust_tui, "Orchestrator ·", 45);
+    let ref_loaded = g808_wait_screen(&rig.ref_tui, "Orchestrator ·", 45);
+    eprintln!("g808 paired leg: plugin loaded rust={rust_loaded} ref={ref_loaded}");
+    // Enter a session on each end (the pane docks in-session at 160
+    // cols) — the seeded reply is the turn.
+    let rust_from = rig.rust_tui.raw_len();
+    let ref_from = rig.ref_tui.raw_len();
+    rig.rust_tui.write(b"hello\r");
+    rig.ref_tui.write(b"hello\r");
+    let rust_replied =
+        rig.rust_tui.wait_for(b"REALCHAIN-REPLAY-OK", rust_from, Duration::from_secs(45));
+    let ref_replied =
+        rig.ref_tui.wait_for(b"REALCHAIN-REPLAY-OK", ref_from, Duration::from_secs(60));
+    eprintln!("g808 paired leg: reply rust={rust_replied} ref={ref_replied}");
+    // THE QUESTION (G-808): does each end's sidebar section still
+    // materialise under the foreign socket? Export-only — the per-end
+    // verdicts ride the survey, judgment belongs to the controller.
+    let rust_section = g808_wait_screen(&rig.rust_tui, "OMO-Slim", 40);
+    let ref_section = g808_wait_screen(&rig.ref_tui, "OMO-Slim", 40);
+    eprintln!(
+        "g808 paired leg: OMO-Slim section rust={rust_section} ref={ref_section} ({})",
+        if control { "control: no foreign socket" } else { "foreign socket present" }
+    );
+    (
+        G808End {
+            wordmark: rust_wordmark,
+            loaded: rust_loaded,
+            replied: rust_replied,
+            section: rust_section,
+        },
+        G808End {
+            wordmark: ref_wordmark,
+            loaded: ref_loaded,
+            replied: ref_replied,
+            section: ref_section,
+        },
+    )
+}
+
+/// Export the two frames (per-end grid dumps + a paired diff + the
+/// per-end presence survey) — the paired verdict's evidence, left for
+/// the controller's adjudication.
+fn g808_export_frames(
+    rig: &G808Rig,
+    scenario: &str,
+    control: bool,
+    rust_end: &G808End,
+    ref_end: &G808End,
+) {
+    let (ref_raw, rust_raw) = capture_settled_pair(&rig.ref_tui, &rig.rust_tui);
+    let roots = [
+        rig.refbox.root.to_string_lossy().into_owned(),
+        rig.rust.root.to_string_lossy().into_owned(),
+    ];
+    let refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let normalize = |grid: &str| normalize_grid(grid, &refs);
+    let ref_grid = normalize(&ref_raw);
+    let rust_grid = normalize(&rust_raw);
+    dump_grid(&format!("{scenario}-foreign-socket-ref"), &ref_grid);
+    dump_grid(&format!("{scenario}-foreign-socket-rust"), &rust_grid);
+    export_grid_diff(scenario, "foreign-socket", &ref_grid, &rust_grid);
+    export_survey(
+        scenario,
+        if control { "control-presence" } else { "foreign-socket-presence" },
+        &[
+            ("rust wordmark under the foreign socket (G-808)", 1, u64::from(rust_end.wordmark)),
+            ("ref wordmark under the foreign socket (G-808)", 1, u64::from(ref_end.wordmark)),
+            ("rust plugin loaded under the foreign socket (G-808)", 1, u64::from(rust_end.loaded)),
+            ("ref plugin loaded under the foreign socket (G-808)", 1, u64::from(ref_end.loaded)),
+            ("rust turn reply under the foreign socket (G-808)", 1, u64::from(rust_end.replied)),
+            ("ref turn reply under the foreign socket (G-808)", 1, u64::from(ref_end.replied)),
+            (
+                "rust OMO-Slim section under the foreign socket (G-808)",
+                1,
+                u64::from(rust_end.section),
+            ),
+            (
+                "ref OMO-Slim section under the foreign socket (G-808)",
+                1,
+                u64::from(ref_end.section),
+            ),
+        ],
+        None,
+    );
+}
+
+/// Snapshot both ends' plugin-boot logs (the port's `<state>/tui.log`
+/// carries the `plugin-host: …` lines; the ref's own log tree carries
+/// its loader's) beside the frames — BEFORE the rig sweep removes the
+/// sandbox trees.
+fn g808_snapshot_logs(rust: &Sandbox, refbox: &Sandbox) {
+    let evidence_dir = wt_logs();
+    for (side, root) in [("port", &rust.root), ("ref", &refbox.root)] {
+        let mut stack = vec![root.join("xdg-state"), root.join("xdg-data")];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("log")) {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("log");
+                    let target = evidence_dir.join(format!("stab2-g808-{side}-{name}"));
+                    let _ = std::fs::copy(&path, target);
+                }
+            }
+        }
+    }
+}
+
+/// `.test-logs` under the worktree root (the paired leg's evidence
+/// files land beside the diff reports).
+fn wt_logs() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crate parent")
+        .parent()
+        .expect("worktree root")
+        .join(".test-logs")
 }
