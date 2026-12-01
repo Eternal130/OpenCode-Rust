@@ -432,6 +432,39 @@ fn sha256_file(path: &Path) -> Option<String> {
     Some(sha256_hex(&bytes))
 }
 
+/// G-902 (rig2b) — a PIN file's sha256, remembered by the file's
+/// IDENTITY (path, length, mtime): the digest is COMPUTED once per
+/// process per identity instead of once per SPAWN. Before this memo,
+/// `Sandbox::env` re-verified the catalog pin and `Sandbox::command`
+/// the rg pin at EVERY use (`models_catalog_file` / `pinned_rg` cache
+/// only the PATH): a 6.6 MB catalog plus a 5.4 MB rg re-hashed
+/// through the pure, unoptimized-profile `sha256_hex` at every rig
+/// spawn put seconds of pure hashing into every gate and every timing
+/// (`g773` 1.4–1.7 s → 7.15–7.87 s per copy, `g799` 0.01 s → 5–8 s;
+/// +3.6…+11.8 s on each of the 49 pair tests). The refusal semantics
+/// are UNCHANGED — an identity change (a swapped or rewritten file:
+/// its length or mtime moves) re-hashes immediately and refuses on
+/// mismatch exactly as before, and the expected value is still
+/// compared on every call (a swapped sidecar or pin table row refuses
+/// without a file change); a same-identity file returns the
+/// remembered digest. No shelling out to a hasher — the pure
+/// `sha256_hex` stays the hasher.
+fn pinned_file_digest(path: &Path) -> Option<String> {
+    // G-902 (rig2b): the memo's key — the file's identity.
+    type PinIdentity = (PathBuf, u64, std::time::SystemTime);
+    type PinDigestMemo = std::collections::HashMap<PinIdentity, String>;
+    static MEMO: std::sync::OnceLock<std::sync::Mutex<PinDigestMemo>> = std::sync::OnceLock::new();
+    let meta = std::fs::metadata(path).ok()?;
+    let identity = (path.to_path_buf(), meta.len(), meta.modified().ok()?);
+    let memo = MEMO.get_or_init(std::sync::Mutex::default);
+    if let Some(hit) = memo.lock().expect("pin digest memo").get(&identity) {
+        return Some(hit.clone());
+    }
+    let digest = sha256_file(path)?;
+    memo.lock().expect("pin digest memo").insert(identity, digest.clone());
+    Some(digest)
+}
+
 /// One `.test-logs` artifact file per harness instance.
 /// G-599 (iv)b/WP4 — the stamp is unix MILLISECONDS plus the pid
 /// (`t9-{tag}-{millis}-{pid}-t9w1.log`): two gateways of one family
@@ -2339,8 +2372,11 @@ fn pinned_rg() -> Option<PathBuf> {
 /// G-827 — verify a cached/extracted pin file's sha256 against the
 /// pinned value. `Err` carries the refusal message (path + expected +
 /// actual) — the caller panics with it (the rig refuses).
+/// G-902 (rig2b): the file's digest comes from the identity-keyed
+/// memo (computed once per process per file identity; re-hashed the
+/// moment the identity changes — a swapped file still refuses).
 fn verify_pinned_digest(file: &Path, expected: &str) -> Result<(), String> {
-    match sha256_file(file) {
+    match pinned_file_digest(file) {
         Some(actual) if actual == expected => Ok(()),
         Some(actual) => Err(format!(
             "the pinned rg cache {} does not match the pin — expected sha256 {expected}, got \
@@ -2844,8 +2880,13 @@ fn validate_catalog_body(bytes: &[u8]) -> Result<(), String> {
 
 /// G-825 — re-check the staged file's digest against the sidecar.
 /// `Err` names the path and both digests (the refusal message).
+/// G-902 (rig2b): the file's digest comes from the identity-keyed
+/// memo (computed once per process per file identity); the SIDECAR is
+/// still read and compared on every call — a swapped sidecar refuses
+/// without a file change, and a swapped file (identity change)
+/// re-hashes and refuses.
 fn verify_catalog_digest(file: &Path, sidecar: &Path) -> Result<(), String> {
-    let Some(actual) = sha256_file(file) else {
+    let Some(actual) = pinned_file_digest(file) else {
         return Err(format!(
             "the staged catalog {} is unreadable — its digest cannot be re-checked",
             file.display()
@@ -3500,10 +3541,17 @@ fn plugin_payload_stamp(source: &Path) -> Option<PathBuf> {
 /// path, and a stray write must fail loudly). G-869 (rig2): the
 /// DIRECTORY mode now MATCHES this doc — the code set 0o755 for every
 /// directory while the doc promised 0555, so the "a stray write must
-/// fail loudly" tripwire did not exist (as root neither mode stops a
-/// write — the tripwire is inert under this lane's root-run gates
-/// and CI's root runners; the doc/code agreement is still the
-/// contract, and `remove_tree` already clears the read-only bits).
+/// fail loudly" tripwire did not exist. G-904 (rig2b): neither mode
+/// stops a write for ROOT — a root-run dev gate is blind to the bits —
+/// but the CI runner is NOT root (the book's evidence:
+/// `exec_defaults_error_protocol` passes there), and the ORDER this
+/// function used was broken for any non-root uid: the parent went
+/// 0555 BEFORE its children were created (`mkdir …: Permission
+/// denied` in CI run 46622296834, all 37 binaries). The tree is now
+/// built whole and each directory chmods 0o555 on the way OUT
+/// (POST-order); `remove_tree` chmods on the way IN (pre-order), so
+/// staging and the sweep both work for a non-root uid (the g869/g904
+/// legs exercise them under uid 65534 through the nonroot re-exec).
 fn copy_tree_readonly(source: &Path, target: &Path, writable: bool) {
     use std::os::unix::fs::PermissionsExt;
     if source.is_file() {
@@ -3515,12 +3563,17 @@ fn copy_tree_readonly(source: &Path, target: &Path, writable: bool) {
         return;
     }
     std::fs::create_dir_all(target).unwrap_or_else(|e| panic!("mkdir {}: {e}", target.display()));
-    let mut perms = std::fs::metadata(target).expect("staged dir").permissions();
-    perms.set_mode(if writable { 0o755 } else { 0o555 });
-    std::fs::set_permissions(target, perms).expect("chmod staged dir");
+    // G-904 (rig2b): create every child FIRST — only then make this
+    // directory read-only (post-order). The old order (0555 before the
+    // children) works only for root, which ignores the permission
+    // bits; for a non-root uid every child mkdir/copy inside the 0555
+    // parent fails with EACCES.
     for entry in std::fs::read_dir(source).expect("read plugin payload dir").flatten() {
         copy_tree_readonly(&entry.path(), &target.join(entry.file_name()), writable);
     }
+    let mut perms = std::fs::metadata(target).expect("staged dir").permissions();
+    perms.set_mode(if writable { 0o755 } else { 0o555 });
+    std::fs::set_permissions(target, perms).expect("chmod staged dir");
 }
 
 /// The staged install generation stamp (any fixed value — the
@@ -3587,15 +3640,20 @@ fn sandbox_registry_sweep() {
 
 fn remove_tree(path: &Path) -> std::io::Result<()> {
     if path.is_dir() {
-        // Clear the read-only bits the plugin staging set (a plain
-        // remove_dir_all fails on 0555 dirs).
-        for entry in std::fs::read_dir(path)?.flatten() {
-            let _ = remove_tree(&entry.path());
-        }
+        // G-904 (rig2b): clear the read-only bit on the way IN —
+        // PRE-order, BEFORE the children are removed. The old order
+        // (children first, chmod after the loop) works only for root:
+        // for a non-root uid, unlinking a child needs write permission
+        // on the still-0555 parent, so every child removal failed and
+        // `remove_dir` then failed ENOTEMPTY — `remove_dir_all` on a
+        // 0555 tree is likewise unusable for a non-root uid.
         use std::os::unix::fs::PermissionsExt;
         let mut perms = std::fs::metadata(path)?.permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(path, perms)?;
+        for entry in std::fs::read_dir(path)?.flatten() {
+            let _ = remove_tree(&entry.path());
+        }
         std::fs::remove_dir(path)
     } else {
         use std::os::unix::fs::PermissionsExt;
@@ -5412,9 +5470,15 @@ mod rig1_unit_tests {
     /// side through `command_ref()`/`env_ref()`.
     #[test]
     fn g799_catalog_switches_reach_both_ends_and_no_inherited_key() {
-        // The pin dir override keeps the leg network-free: a fixture
-        // file with a fresh mtime (within the once-a-day refresh
-        // window) is the staged catalog.
+        // The pin dir override keeps the leg hermetic: the fixture is
+        // the `g825_fixture` SHAPE (G-903, rig2b) — a body PLUS its
+        // matching sidecar, both fresh — so the stage judges the pin
+        // fresh (G-825: fresh = the mtime window AND a matching
+        // sidecar) and NO fetch happens. The old fixture wrote a body
+        // without the sidecar, which since G-825 means "refusing to
+        // trust it": every copy re-fetched the LIVE 6.6 MB catalog
+        // (5–8 s a copy, and the leg needed the network — a failed
+        // fetch red its first assertion).
         let pin_dir =
             Path::new("/tmp/opencode").join(format!("t9-rig1-g799-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&pin_dir);
@@ -5423,12 +5487,15 @@ mod rig1_unit_tests {
         // G-825 (rig2): the fixture body must pass the stage-time
         // validation (a JSON object at/above the size floor) — the
         // old 16-byte `{"fixture": true}` body would now (correctly)
-        // fail it. The assertions below are unchanged.
+        // fail it. G-903 (rig2b): the matching sidecar — the shape
+        // g799 lacked. The assertions below are unchanged.
+        let fixture_body = format!("{{\"fixture\": true, \"pad\": \"{}\"}}", "x".repeat(1100));
+        std::fs::write(&catalog, &fixture_body).expect("fixture catalog");
         std::fs::write(
-            &catalog,
-            format!("{{\"fixture\": true, \"pad\": \"{}\"}}", "x".repeat(1100)),
+            catalog.with_extension("json.sha256"),
+            format!("{}\n", sha256_hex(fixture_body.as_bytes())),
         )
-        .expect("fixture catalog");
+        .expect("fixture sidecar");
         let saved_pin = std::env::var_os("T9_MODELS_PIN_DIR");
         std::env::set_var("T9_MODELS_PIN_DIR", &pin_dir);
         // A canary OPENCODE* key in the TEST process env: the scrub
@@ -5509,10 +5576,13 @@ mod rig2_unit_tests {
     use super::*;
 
     /// Remove a sandbox/fixture root even when a leg below asserts.
+    /// G-904 (rig2b): through `remove_tree` — the g869/g904 legs'
+    /// read-only staged trees (0555 dirs) are not removable by a
+    /// plain `remove_dir_all` for a non-root uid.
     struct Sweep(PathBuf);
     impl Drop for Sweep {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = remove_tree(&self.0);
         }
     }
 
@@ -6220,7 +6290,10 @@ mod rig2_unit_tests {
             assert!(uid != 0, "G-904/WP1: the body must run unprivileged (uid {uid})");
             let root =
                 Path::new("/tmp/opencode").join(format!("t9-rig2-g869-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
+            // G-904 (rig2b): through `remove_tree` — a leftover from a
+            // failed prior run carries 0555 dirs, which a plain
+            // `remove_dir_all` cannot clear for a non-root uid.
+            let _ = remove_tree(&root);
             std::fs::create_dir_all(root.join("src/sub")).expect("source tree");
             std::fs::write(root.join("src/a.txt"), "a").expect("file");
             std::fs::write(root.join("src/sub/b.txt"), "b").expect("file");
@@ -6234,20 +6307,15 @@ mod rig2_unit_tests {
                     & 0o777;
             assert_eq!(dir_mode, 0o555, "the staged ROOT dir is 0555 (the doc's promise)");
             assert_eq!(sub_mode, 0o555, "every staged dir is 0555 (the doc's promise)");
-            let file_mode = std::fs::metadata(target.join("a.txt"))
-                .expect("staged file")
-                .permissions()
-                .mode()
-                & 0o777;
+            let file_mode =
+                std::fs::metadata(target.join("a.txt")).expect("staged file").permissions().mode()
+                    & 0o777;
             assert_eq!(file_mode, 0o444, "the staged files stay 0444");
             // The writable confounder keeps 0755/0644.
             let writable_target = root.join("staged-w");
             copy_tree_readonly(&root.join("src"), &writable_target, true);
-            let writable_mode = std::fs::metadata(&writable_target)
-                .expect("dir")
-                .permissions()
-                .mode()
-                & 0o777;
+            let writable_mode =
+                std::fs::metadata(&writable_target).expect("dir").permissions().mode() & 0o777;
             assert_eq!(writable_mode, 0o755, "the writable confounder keeps 0755 dirs");
             // remove_tree still clears the bits (the sweep proves it).
         });
@@ -6322,10 +6390,7 @@ mod rig2_unit_tests {
         // non-root uid.
         remove_tree(&root)
             .unwrap_or_else(|e| panic!("G-904: the sweep of {} failed: {e}", root.display()));
-        assert!(
-            !root.exists(),
-            "G-904: the read-only staged tree is swept clean as uid {uid}"
-        );
+        assert!(!root.exists(), "G-904: the read-only staged tree is swept clean as uid {uid}");
     }
 
     /// G-904 — every dir 0555, every file 0444, under `root` (the
@@ -6335,8 +6400,8 @@ mod rig2_unit_tests {
         use std::os::unix::fs::PermissionsExt;
         let mut stack = vec![root.to_path_buf()];
         while let Some(path) = stack.pop() {
-            let meta =
-                std::fs::metadata(&path).unwrap_or_else(|e| panic!("G-904: stat {}: {e}", path.display()));
+            let meta = std::fs::metadata(&path)
+                .unwrap_or_else(|e| panic!("G-904: stat {}: {e}", path.display()));
             if meta.is_dir() {
                 assert_eq!(
                     meta.permissions().mode() & 0o777,
