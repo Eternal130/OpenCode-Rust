@@ -262,7 +262,7 @@ fn flagship_sidebar_renders_plugin_version_and_padded_columns() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let (title, rows) = section.expect("the real plugin's sidebar section landed");
+    let (_, rows) = section.expect("the real plugin's sidebar section landed");
     // The structural shape (G-28): every rendered line is a row; the
     // badge is the PLUGIN's version (meta.version — the plugin's
     // package.json) riding the HEADER row, never the app version the

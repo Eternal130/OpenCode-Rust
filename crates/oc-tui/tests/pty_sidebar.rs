@@ -487,6 +487,7 @@ const G808_COLS: u16 = 160;
 const G808_ROWS: u16 = 36;
 
 /// One end's per-observation flags — the presence survey's rows.
+#[allow(clippy::struct_excessive_bools)] // the four flags mirror the survey's four rows
 struct G808End {
     wordmark: bool,
     loaded: bool,

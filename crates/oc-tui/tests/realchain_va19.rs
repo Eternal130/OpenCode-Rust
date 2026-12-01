@@ -227,6 +227,7 @@ fn wait_both_screens_traced(
     ref_secs: u64,
     trace: &mut String,
 ) -> (bool, bool) {
+    use std::fmt::Write as _;
     let start = Instant::now();
     let rust_deadline = start + Duration::from_secs(rust_secs);
     let ref_deadline = start + Duration::from_secs(ref_secs);
@@ -242,24 +243,24 @@ fn wait_both_screens_traced(
             ref_ok = ref_tui.screen_text().contains(needle);
         }
         let elapsed = start.elapsed().as_millis();
-        trace.push_str(&format!(
+        let _ = write!(
+            trace,
             "[v19rn poll] +{elapsed:>6}ms needle={needle:?} rust={} ref={}\n",
             yn(rust_ok),
             yn(ref_ok)
-        ));
+        );
         if start.duration_since(last_dump) >= Duration::from_secs(2) {
             last_dump = Instant::now();
             if !rust_ok && Instant::now() <= rust_deadline {
-                trace.push_str(&format!(
+                let _ = write!(
+                    trace,
                     "[v19rn screen rust] +{elapsed}ms:\n{}\n",
                     rust_tui.screen_text()
-                ));
+                );
             }
             if !ref_ok && Instant::now() <= ref_deadline {
-                trace.push_str(&format!(
-                    "[v19rn screen ref] +{elapsed}ms:\n{}\n",
-                    ref_tui.screen_text()
-                ));
+                let _ =
+                    write!(trace, "[v19rn screen ref] +{elapsed}ms:\n{}\n", ref_tui.screen_text());
             }
         }
         if rust_ok && ref_ok {
