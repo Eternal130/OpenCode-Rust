@@ -211,6 +211,65 @@ fn wait_both_screens(
     })
 }
 
+/// G-823 (stab2): the rename wait with each end's screen polls
+/// CAPTURED — the runner's failing first tries (CI runs 46353281852,
+/// 46471176613, 46567101295) showed one end each missing the dialog's
+/// needle inside the ten-second window while the rename itself later
+/// landed, and nothing on record reconstructed what each end's screen
+/// held. Every poll lands in `trace`; every ~2 s an end still missing
+/// the needle also dumps its current screen into the trace. The trace
+/// is written to `.test-logs/v19rn-polls-<pid>.log` by the caller.
+fn wait_both_screens_traced(
+    rust_tui: &TuiProcess,
+    ref_tui: &TuiProcess,
+    needle: &str,
+    rust_secs: u64,
+    ref_secs: u64,
+    trace: &mut String,
+) -> (bool, bool) {
+    let start = Instant::now();
+    let rust_deadline = start + Duration::from_secs(rust_secs);
+    let ref_deadline = start + Duration::from_secs(ref_secs);
+    let mut rust_ok = false;
+    let mut ref_ok = false;
+    let mut last_dump = start;
+    let yn = |ok: bool| if ok { "hit" } else { "miss" };
+    while Instant::now() < rust_deadline.max(ref_deadline) {
+        if !rust_ok && Instant::now() <= rust_deadline {
+            rust_ok = rust_tui.screen_text().contains(needle);
+        }
+        if !ref_ok && Instant::now() <= ref_deadline {
+            ref_ok = ref_tui.screen_text().contains(needle);
+        }
+        let elapsed = start.elapsed().as_millis();
+        trace.push_str(&format!(
+            "[v19rn poll] +{elapsed:>6}ms needle={needle:?} rust={} ref={}\n",
+            yn(rust_ok),
+            yn(ref_ok)
+        ));
+        if start.duration_since(last_dump) >= Duration::from_secs(2) {
+            last_dump = Instant::now();
+            if !rust_ok && Instant::now() <= rust_deadline {
+                trace.push_str(&format!(
+                    "[v19rn screen rust] +{elapsed}ms:\n{}\n",
+                    rust_tui.screen_text()
+                ));
+            }
+            if !ref_ok && Instant::now() <= ref_deadline {
+                trace.push_str(&format!(
+                    "[v19rn screen ref] +{elapsed}ms:\n{}\n",
+                    ref_tui.screen_text()
+                ));
+            }
+        }
+        if rust_ok && ref_ok {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    (rust_ok, ref_ok)
+}
+
 fn v19_rig(tag: &str) -> V19Rig {
     let lane = lane_lock();
     let gateway = Gateway::spawn_paced(tag, None, &default_pace());
@@ -508,18 +567,43 @@ fn v19rn_rename_success_pair() {
     let mut rig = v19_rig("v19rn");
     boot_both(&mut rig);
     hello_turn(&mut rig);
-    // Open the Sessions dialog, ctrl+r on the selected row → the
-    // rename prompt (prefilled with the current title).
+    // G-823 (stab2): the dialog-open gate is the dialog's OWN chrome —
+    // the old TITLE_TEXT needle is AMBIENT (the tab strip behind the
+    // dialog has carried it since the hello turn, so the wait returned
+    // vacuously at its first poll) and ctrl+r could land before the
+    // dialog mounted: under runner load both keys batch into one input
+    // read on either end and the rename dialog never opens — the three
+    // red runs' shape (one end each try in 46471176613/46567101295,
+    // both ends in 46353281852; the failure-phase grids show the ref
+    // sitting in "Sessions for project" while the rust end shows
+    // "Rename session", and the rename landing LATE past the window).
+    // "rename ctrl+r" is the dialog's action-hint row on BOTH ends.
     rig.write_both(b"\x18l");
-    let ref_open = rig.ref_tui.wait_for_screen(TITLE_TEXT, Duration::from_secs(10));
-    // The needle proves the ref dialog's row; the rust end's open+fill
-    // rides its capture's 10s poll cap (the serial settle(2) this
-    // replaces was approximation padding).
+    let (rust_listed, ref_listed) =
+        wait_both_screens(&rig.rust_tui, &rig.ref_tui, "rename ctrl+r", 10, 10);
+    // ctrl+r on the SELECTED row → the rename prompt (prefilled with
+    // the current title).
     // slow-audit fix A: the rename-dialog legs run CONCURRENTLY (the
     // serial two-line form paid the rust leg on top of the ref's).
+    // G-823: the wait is TRACED — every poll lands in the trace file,
+    // so a recurrence carries its own reconstruction (which end held
+    // what, at which poll).
+    let mut trace = String::new();
     rig.write_both(b"\x12"); // ctrl+r
-    let (rust_rename, ref_rename) =
-        wait_both_screens(&rig.rust_tui, &rig.ref_tui, "Rename session", 10, 10);
+    let (rust_rename, ref_rename) = wait_both_screens_traced(
+        &rig.rust_tui,
+        &rig.ref_tui,
+        "Rename session",
+        10,
+        10,
+        &mut trace,
+    );
+    let trace_path = wt_root()
+        .join(".test-logs")
+        .join(format!("v19rn-polls-{}.log", std::process::id()));
+    std::fs::create_dir_all(trace_path.parent().expect("log dir")).expect("create log dir");
+    std::fs::write(&trace_path, &trace).expect("write the v19rn poll trace");
+    eprintln!("v19rn poll trace: {}", trace_path.display());
     settle(1); // the prompt's prefill repaint
     export_state(&rig, "v19rn", "open");
     // Type the suffix (the input carries the current title): the new
@@ -545,9 +629,10 @@ fn v19rn_rename_success_pair() {
     // relisted dialog rides its capture's poll cap.
     export_state(&rig, "v19rn", "list-after");
     assert!(
-        ref_open && ref_rename && rust_rename && ref_relist,
-        "VA19 rn rig RED: open={ref_open} rename(ref)={ref_rename} rename(rust)={rust_rename} \
-         relist={ref_relist}"
+        rust_listed && ref_listed && ref_rename && rust_rename && ref_relist,
+        "VA19 rn rig RED: listed(rust)={rust_listed} listed(ref)={ref_listed} \
+         rename(ref)={ref_rename} rename(rust)={rust_rename} relist={ref_relist}; poll trace: \
+         {trace_path:?}"
     );
     drop(rig);
 }

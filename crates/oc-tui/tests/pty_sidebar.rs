@@ -219,6 +219,16 @@ fn pty_sidebar_real_omos_sections_render() {
     let url = fake.url.clone();
     let teardown = std::thread::spawn(move || run_tui(&url, 160, 30, Duration::from_secs(60)));
     let result = span.join().expect("driver thread");
+    // G-860: the driver's failure text prints BEFORE the run thread is
+    // joined — the old order joined the run thread first, so a driver
+    // failure (e.g. the plugin's setup refusing the host version, the
+    // section never rendering) burned the full 60 s run budget and the
+    // panic in the run thread DISCARDED the driver's message entirely
+    // (the prove-first run: TRY 2 FAIL at 60.1 s, panic at the join,
+    // reason lost).
+    if let Err(reason) = &result {
+        eprintln!("pty_sidebar_real_omos_sections_render: the driver failed: {reason}");
+    }
     teardown.join().expect("run thread");
     std::env::remove_var("OPENCODE_CONFIG");
     drop(harness);
@@ -226,9 +236,27 @@ fn pty_sidebar_real_omos_sections_render() {
 }
 
 /// Stage the real oh-my-opencode-slim install (package + the hoisted
-/// deps the bundled entries import) into a PTY sandbox.
+/// deps the bundled entries import) into a PTY sandbox. G-860: the
+/// package under test is the STAGED ROOT or nothing — the
+/// cache-following branch is gone (`@latest` took whatever was newest
+/// and 3.0.8+ refuses hosts older than 2.3.0 while this port reports
+/// 2.0.24), and any version other than the pin FAILS the test naming
+/// both versions (never a silent skip, never a wrong-version pass).
 fn stage_real_omos(tag: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let source = omos_source()?;
+    let package = std::fs::read_to_string(source.join("package.json")).expect("package.json");
+    let staged = package
+        .split("\"version\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').nth(1))
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(
+        staged, OMOS_PINNED_VERSION,
+        "the staged oh-my-opencode-slim is {staged:?}, the pinned version is \
+         {OMOS_PINNED_VERSION:?} — 3.0.8+ refuses hosts older than 2.3.0 (this port reports \
+         2.0.24), so the test refuses to run anything but the pin (G-860)"
+    );
     let sandbox = sandbox_env(tag);
     let node_modules = sandbox.join("plugins").join("node_modules");
     let package = node_modules.join("oh-my-opencode-slim");
@@ -251,27 +279,18 @@ fn stage_real_omos(tag: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)
     Some((sandbox, entry))
 }
 
-/// The live omo-slim install (read-only) or the staged `OC_OMOS_ROOT`.
+/// G-860: the ONE exact version this test runs — the newest release
+/// line that supports the 2.0.24 host (3.0.8 requires `opencode
+/// >=2.3.0` and its setup throws `OpenCode <version> is unsupported`).
+const OMOS_PINNED_VERSION: &str = "3.0.3";
+
+/// The staged `OC_OMOS_ROOT` or NOTHING (G-860: the live-cache branch
+/// is gone — `oh-my-opencode-slim@latest` followed the registry and
+/// CI run 46426899543 caught 3.0.8's refusal; the package under test
+/// is the staged root or nothing).
 fn omos_source() -> Option<std::path::PathBuf> {
-    if let Ok(root) = std::env::var("OC_OMOS_ROOT") {
-        let root = std::path::PathBuf::from(root);
-        return root.join("dist/server/index.js").is_file().then_some(root);
-    }
-    let cache_root = std::env::var("XDG_CACHE_HOME")
-        .unwrap_or_else(|_| std::env::var("HOME").map(|h| h + "/.cache").unwrap_or_default());
-    let base = std::path::Path::new(&cache_root).join("opencode/npm/oh-my-opencode-slim@latest");
-    let mut stamps: Vec<std::path::PathBuf> = std::fs::read_dir(base)
-        .ok()?
-        .filter_map(std::result::Result::ok)
-        .filter(|entry| entry.path().is_dir())
-        .map(|entry| entry.path())
-        .collect();
-    stamps.sort();
-    stamps
-        .into_iter()
-        .rev()
-        .map(|stamp| stamp.join("node_modules").join("oh-my-opencode-slim"))
-        .find(|root| root.join("dist/server/index.js").is_file())
+    let root = std::path::PathBuf::from(std::env::var("OC_OMOS_ROOT").ok()?);
+    root.join("dist/server/index.js").is_file().then_some(root)
 }
 
 fn copy_tree(source: &std::path::Path, destination: &std::path::Path) {
@@ -415,4 +434,180 @@ fn pty_sidebar_overlay_cycle_solid_path() {
     teardown.join().expect("run thread");
     drop(harness);
     result.expect("the overlay cycle");
+}
+
+// ---------------------------------------------------------------------------
+// G-808 (lane stab2) — the paired leg: the same pinned plugin under the
+// same foreign IDE socket on BOTH ends.
+// ---------------------------------------------------------------------------
+
+#[path = "realchain_harness.rs"]
+mod realchain_harness;
+
+/// A stray foreign IDE socket of our own (`/tmp/code-<uuid>`, the VS
+/// Code remote server's shape): bound + listening while the guard
+/// lives, the file removed on drop (a panic path included). The
+/// plugin's v2 config watcher walks the project-config ancestors (the
+/// v2 host flavor: every directory up to `/`) through bun's `fs.watch`,
+/// which opens every entry it enumerates — an `open(2)` on this socket
+/// answers ENXIO, the ledger's RL-3 line.
+struct ForeignSocket {
+    path: std::path::PathBuf,
+    _listener: std::os::unix::net::UnixListener,
+}
+
+impl ForeignSocket {
+    fn bind() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.subsec_nanos());
+        let path = std::path::PathBuf::from(format!(
+            "/tmp/code-{}-{nanos}",
+            std::process::id()
+        ));
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind the stray socket");
+        Self { path, _listener: listener }
+    }
+}
+
+impl Drop for ForeignSocket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// THE PAIRED LEG (G-808, lane stab2): the same plugin
+/// (oh-my-opencode-slim, the pinned payload version) staged on BOTH
+/// ends, booted with a foreign `/tmp/code-<uuid>` IDE socket present —
+/// does each end's sidebar section still materialise? The two frames
+/// are exported (per-end grid dumps + a paired diff + a per-end
+/// presence survey) and left for the controller's adjudication: the
+/// test asserts NOTHING about the comparison (W12 no-judgment) — the
+/// per-end verdicts ride the survey rows.
+///
+/// `#[ignore]`d: the socket is MACHINE-GLOBAL (`/tmp`) — running this
+/// leg beside the merge profile's or the sharded anchors' other plugin
+/// legs would red THEIR ref ends (the same walk opens the same
+/// socket). Run it SOLO:
+/// `cargo nextest run -p oc-tui --locked --run-ignored only -E 'test(g808_foreign_socket_paired_leg)'`
+#[test]
+#[ignore = "the foreign socket is machine-global (/tmp): run solo, never beside other plugin legs (G-808)"]
+fn g808_foreign_socket_paired_leg() {
+    use realchain_harness::{
+        capture_settled_pair, default_pace, dump_grid, export_grid_diff, export_survey,
+        normalize_grid, plugin_lane_skip_reason, ref_lane_skip_reason, ref_service_stop,
+        ref_stage, ref_tui_spawn, sandbox, service_start, service_stop, stage_plugins, Gateway,
+        TuiProcess,
+    };
+    if let Some(reason) = ref_lane_skip_reason() {
+        eprintln!("paired leg skipped: no reference lane: {reason}");
+        return;
+    }
+    if let Some(reason) = plugin_lane_skip_reason() {
+        eprintln!("paired leg skipped: no pinned plugin payload: {reason}");
+        return;
+    }
+    let _lane = realchain_harness::lane_lock();
+    let socket = ForeignSocket::bind();
+    eprintln!("g808 paired leg: foreign socket at {}", socket.path.display());
+
+    const COLS: u16 = 160;
+    const ROWS: u16 = 36;
+    let gateway = Gateway::spawn_paced("stab2-g808", None, &default_pace());
+    let rust = sandbox("stab2-g808", gateway.port);
+    let refbox = sandbox("stab2-g808ref", gateway.port);
+    // The PINNED version on BOTH ends (G-860's pin: 3.0.3 — the
+    // version that supports the 2.0.24 host; 3.0.8+ refuses it).
+    let rust_specs = stage_plugins(&rust, false);
+    let ref_specs = stage_plugins(&refbox, true);
+    assert_eq!(rust_specs, ref_specs, "both ends must carry the SAME plugin specs");
+    rust.write_config(&[], "replay/claude-opus-4-7");
+    refbox.write_ref_config(&[], "replay/claude-opus-4-7");
+    let stage = ref_stage(&refbox);
+    ref_service_stop(&refbox, &stage);
+    let server = service_start(&rust);
+    let _ = &server.url;
+    let mut rust_tui = TuiProcess::spawn(&rust, COLS, ROWS);
+    let mut ref_tui = ref_tui_spawn(&refbox, &stage, COLS, ROWS);
+
+    // Boot: generous windows — the plugin's config-watcher walk of the
+    // machine's /tmp runs beside the boot on BOTH ends (the walk is
+    // the mechanism under test, so the load it brings is in scope).
+    let wait_screen = |tui: &TuiProcess, needle: &str, secs: u64| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+        while std::time::Instant::now() < deadline {
+            if tui.screen_text().contains(needle) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        false
+    };
+    let rust_wordmark = wait_screen(&rust_tui, "█▀▀█", 60);
+    let ref_wordmark = wait_screen(&ref_tui, "█▀▀█", 90);
+    eprintln!(
+        "g808 paired leg: wordmark rust={rust_wordmark} ref={ref_wordmark} (the ref lives/dies \
+         under the socket is itself evidence)"
+    );
+    // The plugin-loaded face (both ends): the composer's agent row
+    // flips from the base `Build ·` to the omo plugin's
+    // `Orchestrator ·` (the w13-omo needle family).
+    let rust_loaded = wait_screen(&rust_tui, "Orchestrator ·", 45);
+    let ref_loaded = wait_screen(&ref_tui, "Orchestrator ·", 45);
+    eprintln!("g808 paired leg: plugin loaded rust={rust_loaded} ref={ref_loaded}");
+    // Enter a session on each end (the pane docks in-session at 160
+    // cols) — the seeded reply is the turn.
+    let rust_from = rust_tui.raw_len();
+    let ref_from = ref_tui.raw_len();
+    rust_tui.write(b"hello\r");
+    ref_tui.write(b"hello\r");
+    let rust_replied = rust_tui.wait_for(b"REALCHAIN-REPLAY-OK", rust_from, Duration::from_secs(45));
+    let ref_replied = ref_tui.wait_for(b"REALCHAIN-REPLAY-OK", ref_from, Duration::from_secs(60));
+    eprintln!("g808 paired leg: reply rust={rust_replied} ref={ref_replied}");
+    // THE QUESTION (G-808): does each end's sidebar section still
+    // materialise under the foreign socket? Export-only — the per-end
+    // verdicts ride the survey, judgment belongs to the controller.
+    let rust_section = wait_screen(&rust_tui, "OMO-Slim", 40);
+    let ref_section = wait_screen(&ref_tui, "OMO-Slim", 40);
+    eprintln!(
+        "g808 paired leg: OMO-Slim section rust={rust_section} ref={ref_section} (foreign \
+         socket present: {})",
+        socket.path.display()
+    );
+    // The two frames, exported for the controller's adjudication.
+    let (ref_raw, rust_raw) = capture_settled_pair(&ref_tui, &rust_tui);
+    let roots = [
+        refbox.root.to_string_lossy().into_owned(),
+        rust.root.to_string_lossy().into_owned(),
+    ];
+    let refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let normalize = |grid: &str| normalize_grid(grid, &refs);
+    let ref_grid = normalize(&ref_raw);
+    let rust_grid = normalize(&rust_raw);
+    dump_grid("stab2-g808-foreign-socket-ref", &ref_grid);
+    dump_grid("stab2-g808-foreign-socket-rust", &rust_grid);
+    export_grid_diff("stab2-g808", "foreign-socket", &ref_grid, &rust_grid);
+    export_survey(
+        "stab2-g808",
+        "foreign-socket-presence",
+        &[
+            ("rust wordmark under the foreign socket (G-808)", 1, u64::from(rust_wordmark)),
+            ("ref wordmark under the foreign socket (G-808)", 1, u64::from(ref_wordmark)),
+            ("rust plugin loaded under the foreign socket (G-808)", 1, u64::from(rust_loaded)),
+            ("ref plugin loaded under the foreign socket (G-808)", 1, u64::from(ref_loaded)),
+            ("rust turn reply under the foreign socket (G-808)", 1, u64::from(rust_replied)),
+            ("ref turn reply under the foreign socket (G-808)", 1, u64::from(ref_replied)),
+            ("rust OMO-Slim section under the foreign socket (G-808)", 1, u64::from(rust_section)),
+            ("ref OMO-Slim section under the foreign socket (G-808)", 1, u64::from(ref_section)),
+        ],
+        None,
+    );
+    // The rig teardown (the TUIs, the services, the sandbox trees).
+    rust_tui.shutdown(Duration::from_secs(10));
+    ref_tui.shutdown(Duration::from_secs(10));
+    ref_service_stop(&refbox, &stage);
+    service_stop(&rust);
+    drop(gateway);
+    drop(_lane);
+    drop(socket);
 }
