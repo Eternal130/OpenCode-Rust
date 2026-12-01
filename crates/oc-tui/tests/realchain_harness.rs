@@ -1050,9 +1050,9 @@ fn adaptive_service_port(root: &Path) -> u16 {
     let width = band_high - band_low;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     root.hash(&mut hasher);
-    let mut port = band_low + (hasher.finish() % width) as u32;
+    let mut port = band_low + u32::try_from(hasher.finish() % u64::from(width)).unwrap_or(0);
     for _ in 0..10_000 {
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        if std::net::TcpListener::bind(("127.0.0.1", port as u16)).is_ok() {
             std::fs::write(&pin, port.to_string()).expect("pin rust service port");
             return port as u16;
         }
@@ -2340,7 +2340,8 @@ fn verify_pinned_digest(file: &Path, expected: &str) -> Result<(), String> {
         Some(actual) if actual == expected => Ok(()),
         Some(actual) => Err(format!(
             "the pinned rg cache {} does not match the pin — expected sha256 {expected}, got \
-             {actual}"
+             {actual}",
+            file.display()
         )),
         None => Err(format!(
             "the pinned rg cache {} is unreadable — expected sha256 {expected}",
@@ -3114,12 +3115,12 @@ impl Sandbox {
         let width = band_high - band_low;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.root.hash(&mut hasher);
-        let mut port = band_low + (hasher.finish() % width) as u32;
+        let mut port = band_low + u32::try_from(hasher.finish() % u64::from(width)).unwrap_or(0);
         // Incumbent probe: never hand out a port something already
         // listens on (a user's manually-source-run ref service, or a
         // neighbor sandbox's daemon). Walk forward until bind works.
         for _ in 0..2_000 {
-            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            if std::net::TcpListener::bind(("127.0.0.1", port as u16)).is_ok() {
                 std::fs::write(&pin, port.to_string()).expect("pin ref service port");
                 return port as u16;
             }
@@ -5567,7 +5568,7 @@ mod rig2_unit_tests {
         }
         let (_guard, shard, waited_ms) =
             acquire_lane_lock(&dir, 4, std::process::id() + 1_000);
-        assert_eq!(shard, 2, "the first FREE shard is 2 (shards 1 and 3 are held, 0 is free)");
+        assert_eq!(shard, 0, "the first FREE shard is 0 (the scan starts at 0; shards 1 and 3 are held)");
         assert_eq!(waited_ms, 0, "a free shard is taken without waiting");
         drop(held);
     }
@@ -5706,7 +5707,10 @@ mod rig2_unit_tests {
     /// a reason.
     #[test]
     fn g825_validate_catalog_body_shapes() {
-        assert!(validate_catalog_body(br#"{"a": 1, "pad": "0000000000"}"#.repeat(100).as_slice()).is_ok());
+        // One valid JSON object above the 1024-byte floor (a repeated
+        // literal would concatenate many documents — not valid JSON).
+        let good = format!("{{\"pad\": \"{}\"}}", "0".repeat(1100));
+        assert!(validate_catalog_body(good.as_bytes()).is_ok());
         assert!(validate_catalog_body(b"{}").is_err(), "under the size floor");
         assert!(
             validate_catalog_body(format!("\"{}\"", "s".repeat(1100)).as_bytes()).is_err(),
@@ -5982,7 +5986,13 @@ mod rig2_unit_tests {
         unsafe {
             let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
             assert!(fd >= 0, "socket");
-            let addr = libc::sockaddr_in {
+            let src_addr = libc::sockaddr_in {
+                sin_family: libc::AF_INET as u16,
+                sin_port: victim_port.to_be(),
+                sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes([127, 0, 0, 1]) },
+                sin_zero: std::mem::zeroed(),
+            };
+            let dst_addr = libc::sockaddr_in {
                 sin_family: libc::AF_INET as u16,
                 sin_port: service_port.to_be(),
                 sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes([127, 0, 0, 1]) },
@@ -5990,13 +6000,13 @@ mod rig2_unit_tests {
             };
             let bind_rc = libc::bind(
                 fd,
-                &addr as *const libc::sockaddr_in as *const libc::sockaddr,
+                &src_addr as *const libc::sockaddr_in as *const libc::sockaddr,
                 std::mem::size_of::<libc::sockaddr_in>() as u32,
             );
             assert_eq!(bind_rc, 0, "bind the source port {victim_port}");
             let connect_rc = libc::connect(
                 fd,
-                &addr as *const libc::sockaddr_in as *const libc::sockaddr,
+                &dst_addr as *const libc::sockaddr_in as *const libc::sockaddr,
                 std::mem::size_of::<libc::sockaddr_in>() as u32,
             );
             assert_eq!(connect_rc, 0, "connect with the explicit source port");
