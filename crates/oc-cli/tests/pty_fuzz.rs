@@ -925,8 +925,7 @@ impl FuzzPty {
                     // raw waitpid bits rebuild an `ExitStatus`, which
                     // keeps the signal and the core-dump flag).
                     use std::os::unix::process::ExitStatusExt as RawStatus;
-                    self.reaped =
-                        Some(<std::process::ExitStatus as RawStatus>::from_raw(status));
+                    self.reaped = Some(<std::process::ExitStatus as RawStatus>::from_raw(status));
                 }
             }
         }
@@ -1176,10 +1175,7 @@ fn g810_a_child_killed_by_signal_names_the_signal() {
             "a death by {name} must name the signal (number + name), got: {cause:?}"
         );
         let chord_error = format!("exit chord exited with {cause}");
-        assert!(
-            chord_error.contains(name),
-            "the chord's error names the signal: {chord_error:?}"
-        );
+        assert!(chord_error.contains(name), "the chord's error names the signal: {chord_error:?}");
     }
 }
 
@@ -1532,9 +1528,7 @@ fn exit_protocol(pty: &mut FuzzPty) -> Result<(), String> {
             Some(status) if status.code() == Some(0) => return Ok(()),
             // G-810: a death by signal reports the signal (number +
             // name + the core-dump flag), not the folded `-1`.
-            Some(status) => {
-                return Err(format!("exit chord exited with {}", death_cause(&status)))
-            }
+            Some(status) => return Err(format!("exit chord exited with {}", death_cause(&status))),
             None => std::thread::sleep(Duration::from_millis(50)),
         }
     }

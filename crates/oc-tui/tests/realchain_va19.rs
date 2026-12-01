@@ -590,17 +590,10 @@ fn v19rn_rename_success_pair() {
     // what, at which poll).
     let mut trace = String::new();
     rig.write_both(b"\x12"); // ctrl+r
-    let (rust_rename, ref_rename) = wait_both_screens_traced(
-        &rig.rust_tui,
-        &rig.ref_tui,
-        "Rename session",
-        10,
-        10,
-        &mut trace,
-    );
-    let trace_path = wt_root()
-        .join(".test-logs")
-        .join(format!("v19rn-polls-{}.log", std::process::id()));
+    let (rust_rename, ref_rename) =
+        wait_both_screens_traced(&rig.rust_tui, &rig.ref_tui, "Rename session", 10, 10, &mut trace);
+    let trace_path =
+        wt_root().join(".test-logs").join(format!("v19rn-polls-{}.log", std::process::id()));
     std::fs::create_dir_all(trace_path.parent().expect("log dir")).expect("create log dir");
     std::fs::write(&trace_path, &trace).expect("write the v19rn poll trace");
     eprintln!("v19rn poll trace: {}", trace_path.display());

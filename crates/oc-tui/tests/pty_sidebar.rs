@@ -461,10 +461,7 @@ impl ForeignSocket {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.subsec_nanos());
-        let path = std::path::PathBuf::from(format!(
-            "/tmp/code-{}-{nanos}",
-            std::process::id()
-        ));
+        let path = std::path::PathBuf::from(format!("/tmp/code-{}-{nanos}", std::process::id()));
         let listener =
             std::os::unix::net::UnixListener::bind(&path).expect("bind the stray socket");
         Self { path, _listener: listener }
@@ -496,9 +493,8 @@ impl Drop for ForeignSocket {
 fn g808_foreign_socket_paired_leg() {
     use realchain_harness::{
         capture_settled_pair, default_pace, dump_grid, export_grid_diff, export_survey,
-        normalize_grid, plugin_lane_skip_reason, ref_lane_skip_reason, ref_service_stop,
-        ref_stage, ref_tui_spawn, sandbox, service_start, service_stop, stage_plugins, Gateway,
-        TuiProcess,
+        normalize_grid, plugin_lane_skip_reason, ref_lane_skip_reason, ref_service_stop, ref_stage,
+        ref_tui_spawn, sandbox, service_start, service_stop, stage_plugins, Gateway, TuiProcess,
     };
     if let Some(reason) = ref_lane_skip_reason() {
         eprintln!("paired leg skipped: no reference lane: {reason}");
@@ -622,10 +618,8 @@ fn g808_foreign_socket_paired_leg() {
     // The two frames, exported for the controller's adjudication.
     let scenario = if control { "stab2-g808-ctl" } else { "stab2-g808" };
     let (ref_raw, rust_raw) = capture_settled_pair(&ref_tui, &rust_tui);
-    let roots = [
-        refbox.root.to_string_lossy().into_owned(),
-        rust.root.to_string_lossy().into_owned(),
-    ];
+    let roots =
+        [refbox.root.to_string_lossy().into_owned(), rust.root.to_string_lossy().into_owned()];
     let refs: Vec<&str> = roots.iter().map(String::as_str).collect();
     let normalize = |grid: &str| normalize_grid(grid, &refs);
     let ref_grid = normalize(&ref_raw);
@@ -661,9 +655,11 @@ fn g808_foreign_socket_paired_leg() {
                 let path = entry.path();
                 if path.is_dir() {
                     stack.push(path);
-                } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    n.ends_with(".log")
-                }) {
+                } else if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".log"))
+                {
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("log");
                     let target = evidence_dir.join(format!("stab2-g808-{side}-{name}"));
                     let _ = std::fs::copy(&path, target);

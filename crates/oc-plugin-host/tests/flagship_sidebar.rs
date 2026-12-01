@@ -215,10 +215,7 @@ fn flagship_sidebar_section_materializes_from_the_real_plugin() {
         "the header row renders (G-28 structural shape, the title is the blank border line): \
          title={title:?} rows={rows:?}"
     );
-    assert!(
-        rows.iter().any(|row| row.contains("explorer")),
-        "the agent roster renders: {rows:?}"
-    );
+    assert!(rows.iter().any(|row| row.contains("explorer")), "the agent roster renders: {rows:?}");
     // Every row is a sane single-line label (the tree walk flattened,
     // not interleaved).
     for row in &rows {
