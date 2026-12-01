@@ -178,6 +178,27 @@ fn pty_sidebar_plugin_section_renders_through_the_host() {
 /// (G-860: `OC_OMOS_ROOT` — the live-cache branch is gone; locally a
 /// printed skip without it, CI §12.3's pinned staging step is the
 /// real run).
+/// The driver leg of [`pty_sidebar_real_omos_sections_render`]: the
+/// home wordmark, the first session, the real plugin's OMO-Slim
+/// section (header + roster), then the exit chord.
+fn drive_omos_sections(driver: &mut HarnessHandle) -> Result<(), String> {
+    if !driver.wait_for(WORDMARK, Duration::from_secs(20)) {
+        return Err("the home wordmark never rendered".to_owned());
+    }
+    open_first_session(driver, b"Alpha")?;
+    // The REAL plugin's section: the header row carries the
+    // "OMO-Slim" title and the roster's agent rows follow.
+    let header = wait_pane(driver, "OMO-Slim", Duration::from_secs(25))
+        .ok_or_else(|| "the OMO-Slim section header never rendered".to_owned())?;
+    let roster = wait_pane(driver, "explorer", Duration::from_secs(5))
+        .ok_or_else(|| "the agent roster never rendered".to_owned())?;
+    if roster <= header {
+        return Err(format!("the roster ({roster}) must sit under the header ({header})"));
+    }
+    let from = driver.raw_len();
+    assert_exit_ack(driver, from).map_err(|error| format!("teardown: {error}"))
+}
+
 #[test]
 fn pty_sidebar_real_omos_sections_render() {
     let Some((sandbox, entry)) = stage_real_omos("sidebar-omos") else {
@@ -201,40 +222,52 @@ fn pty_sidebar_real_omos_sections_render() {
     let harness = LiveHarness::attach(160, 30);
     let mut driver = harness.handle();
     let span = std::thread::spawn(move || -> Result<(), String> {
-        if !driver.wait_for(WORDMARK, Duration::from_secs(20)) {
-            return Err("the home wordmark never rendered".to_owned());
+        let result = drive_omos_sections(&mut driver);
+        if result.is_err() {
+            // G-860(c): a driver failure used to strand the in-process
+            // TUI (the driver's early Err skips its own exit chord, so
+            // the app never exited and the run thread burned its full
+            // 60 s budget). Best-effort the exit chord here so the TUI
+            // exits promptly on the FAILURE path — the PASS path (which
+            // ends in its own assert_exit_ack inside the driver body)
+            // is byte-identical in sequence and timing.
+            let from = driver.raw_len();
+            if let Err(error) = assert_exit_ack(&mut driver, from) {
+                eprintln!(
+                    "pty_sidebar_real_omos_sections_render: the best-effort exit chord failed: {error}"
+                );
+            }
         }
-        open_first_session(&mut driver, b"Alpha")?;
-        // The REAL plugin's section: the header row carries the
-        // "OMO-Slim" title and the roster's agent rows follow.
-        let header = wait_pane(&driver, "OMO-Slim", Duration::from_secs(25))
-            .ok_or_else(|| "the OMO-Slim section header never rendered".to_owned())?;
-        let roster = wait_pane(&driver, "explorer", Duration::from_secs(5))
-            .ok_or_else(|| "the agent roster never rendered".to_owned())?;
-        if roster <= header {
-            return Err(format!("the roster ({roster}) must sit under the header ({header})"));
-        }
-        let from = driver.raw_len();
-        assert_exit_ack(&mut driver, from).map_err(|error| format!("teardown: {error}"))?;
-        Ok(())
+        result
     });
     let url = fake.url.clone();
     let teardown = std::thread::spawn(move || run_tui(&url, 160, 30, Duration::from_secs(60)));
     let result = span.join().expect("driver thread");
-    // G-860: the driver's failure text prints BEFORE the run thread is
-    // joined — the old order joined the run thread first, so a driver
-    // failure (e.g. the plugin's setup refusing the host version, the
-    // section never rendering) burned the full 60 s run budget and the
-    // panic in the run thread DISCARDED the driver's message entirely
-    // (the prove-first run: TRY 2 FAIL at 60.1 s, panic at the join,
-    // reason lost).
+    // G-860(c), the truth of this report: the eprintln below goes to
+    // fd 2. With the closure's best-effort exit chord the TUI (and its
+    // stderr redirect) has ALREADY ended by the time the driver thread
+    // joins, so the print reaches nextest's capture too; if the chord
+    // fails, the redirect still owns fd 2 while the run thread lives
+    // and the print lands only in the sandbox tui.log — which the
+    // runtime-gates §12.3 job does not upload. The REASON therefore
+    // always rides the final panic: the run thread is joined WITHOUT
+    // expect (its outcome is kept), and the panic names the driver's
+    // reason and how the run thread ended. The exit chord also ends
+    // the TUI promptly on failure, so the run thread no longer burns
+    // its 60 s budget waiting for a deadline that already elapsed.
     if let Err(reason) = &result {
         eprintln!("pty_sidebar_real_omos_sections_render: the driver failed: {reason}");
     }
-    teardown.join().expect("run thread");
+    let run_outcome = teardown.join();
     std::env::remove_var("OPENCODE_CONFIG");
     drop(harness);
-    result.expect("the real plugin's sidebar sections render");
+    let run_note = match &run_outcome {
+        Ok(()) => "the run thread exited cleanly".to_owned(),
+        Err(_) => "the run thread panicked".to_owned(),
+    };
+    result.unwrap_or_else(|reason| {
+        panic!("the real plugin's sidebar sections render ({run_note}): {reason}")
+    });
 }
 
 /// Stage the real oh-my-opencode-slim install (package + the hoisted
