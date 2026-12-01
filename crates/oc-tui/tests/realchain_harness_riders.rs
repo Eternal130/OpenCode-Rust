@@ -372,19 +372,27 @@ mod g461_ref_port_tests {
     use crate::realchain_harness::*;
     use std::path::Path;
 
-    /// Mirror of the deterministic hashed base in `Sandbox::ref_service_port`.
+    /// Mirror of the deterministic hashed base in `Sandbox::ref_service_port`
+    /// (G-845: the base is hashed into the DERIVED ref band).
     fn hashed_base(root: &Path) -> u16 {
         use std::hash::{Hash, Hasher};
+        let (band_low, band_high) = ref_service_band();
+        let width = band_high - band_low;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         root.hash(&mut hasher);
-        50_000 + (hasher.finish() % 10_000) as u16
+        let port = band_low + u32::try_from(hasher.finish() % u64::from(width)).unwrap_or(0);
+        port as u16
     }
 
     /// G-461 — an incumbent listener on a sandbox's hashed base port
     /// (the shape of a stray user-run `ref serve --service` DETACH
     /// child) must never be handed out: the probe walks past it, stays
-    /// in the 50000-60000 band, and the pick is pinned so a re-call
-    /// cannot silently re-point the sandbox at its own live daemon.
+    /// in the band, and the pick is pinned so a re-call cannot
+    /// silently re-point the sandbox at its own live daemon.
+    /// Re-pinned for G-845 (rig2): the band is DERIVED from the live
+    /// ephemeral range (strictly below its low end), not the old
+    /// hardcoded 50000-60000 — the incumbent-walk contract is the
+    /// unchanged subject.
     ///
     /// Adaptive incumbent: we try to bind the hashed base ourselves.
     /// If the bind succeeds we own a dummy incumbent; if it fails with
@@ -409,7 +417,11 @@ mod g461_ref_port_tests {
             Err(e) => panic!("unexpected bind error on base port {base}: {e}"),
         };
         let port = sb.ref_service_port();
-        assert!((50_000..60_000).contains(&port), "port {port} outside the pinned band");
+        let (band_low, band_high) = ref_service_band();
+        assert!(
+            (band_low..band_high).contains(&u32::from(port)),
+            "port {port} outside the derived ref band {band_low}-{band_high} (G-845)"
+        );
         assert_ne!(port, base, "must walk past the incumbent listener");
         drop(incumbent);
         // The pin is cached: even after the incumbent is gone, the

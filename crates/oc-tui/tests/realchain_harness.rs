@@ -957,7 +957,10 @@ fn rust_service_band() -> (u32, u32) {
 }
 
 /// The ref managed-daemon band (see [`service_port_bands`]).
-fn ref_service_band() -> (u32, u32) {
+/// G-845 (rig2) — the REF band, derived at rig construction from the
+/// kernel's live ephemeral range (strictly below its low end, disjoint
+/// from the rust band). Pub for the g461 rider's re-pinned band assert.
+pub fn ref_service_band() -> (u32, u32) {
     service_port_bands().1
 }
 
