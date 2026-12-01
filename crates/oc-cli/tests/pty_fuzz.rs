@@ -651,9 +651,12 @@ struct FuzzPty {
     /// incremental `refresh_screen` offset (a respawn resets both the
     /// analyzer and the capture).
     fed: usize,
-    /// The exit code once OUR waitpid (the job-control poll) reaped
+    /// The exit status once OUR waitpid (the job-control poll) reaped
     /// the child — std's `try_wait` then ECHILDs, so the poll caches it.
-    reaped: Option<i32>,
+    /// G-810: the FULL status (an `ExitStatus`), not a folded code —
+    /// a death by signal carries no code and the old `i32` cache
+    /// folded every signal into `-1`.
+    reaped: Option<std::process::ExitStatus>,
 }
 
 impl FuzzPty {
@@ -918,26 +921,36 @@ impl FuzzPty {
                     let _ = libc::kill(pid, libc::SIGCONT);
                 } else if self.reaped.is_none() {
                     // Reaped an EXIT (WUNTRACED waitpid collects it) —
-                    // cache the code for exit_code().
+                    // cache the FULL status for exit_code() (G-810: the
+                    // raw waitpid bits rebuild an `ExitStatus`, which
+                    // keeps the signal and the core-dump flag).
                     self.reaped =
-                        Some(if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { -1 });
+                        Some(<std::process::ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(status));
                 }
             }
         }
     }
 
-    /// Poll the child: `None` while running, `Some(code)` on exit
-    /// (signals map to negative codes).
-    fn exit_code(&mut self) -> Option<i32> {
-        if let Some(code) = self.reaped {
-            return Some(code);
+    /// Poll the child: `None` while running, `Some(status)` on exit
+    /// (G-810: the full status — the callers that only need the code
+    /// fold it via `ExitStatus::code`).
+    fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
+        if let Some(status) = self.reaped {
+            return Some(status);
         }
         match self.child.try_wait() {
-            Ok(status) => status.map(|status| status.code().unwrap_or(-1)),
+            Ok(status) => status,
             // ECHILD after our own WUNTRACED poll reaped it.
             Err(error) if error.raw_os_error() == Some(10) => self.reaped,
             Err(error) => panic!("try_wait: {error}"),
         }
+    }
+
+    /// Poll the child's exit code: `None` while running, `Some(code)`
+    /// on exit (signals map to negative codes — the zero-comparison
+    /// seam; the REPORTING uses [`Self::exit_status`] + `death_cause`).
+    fn exit_code(&mut self) -> Option<i32> {
+        self.exit_status().map(|status| status.code().unwrap_or(-1))
     }
 
     fn kill(mut self) {
@@ -1087,6 +1100,88 @@ fn gen_action(rng: &mut StdRng) -> Action {
 
 // -- invariants + the run loop ------------------------------------------------
 
+fn exit_code_of(status: &std::process::ExitStatus) -> i32 {
+    status.code().unwrap_or(-1)
+}
+
+/// G-810: what the child's death carries — an exit code, or the
+/// signal that killed it (number + name + the core-dump flag). The
+/// old `status.code().unwrap_or(-1)` folded every signal into `-1`,
+/// so a death by OOM-kill/abort/segfault read as a bare `-1` in the
+/// chord's error and the driver's line, unattributable. Both
+/// reporting sites build their message through this helper.
+fn death_cause(status: &std::process::ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return format!("code {code}");
+    }
+    use std::os::unix::process::ExitStatusExt;
+    let signal = status.signal().unwrap_or(0);
+    let core = if status.core_dumped() { ", core dumped" } else { "" };
+    format!("signal {signal} ({}){core}", signal_name(signal))
+}
+
+/// The signal's name for [`death_cause`] (Linux's 1..=31 table; the
+/// unknown arm keeps the number, which the message already carries).
+fn signal_name(signal: i32) -> &'static str {
+    match signal {
+        libc::SIGHUP => "SIGHUP",
+        libc::SIGINT => "SIGINT",
+        libc::SIGQUIT => "SIGQUIT",
+        libc::SIGILL => "SIGILL",
+        libc::SIGTRAP => "SIGTRAP",
+        libc::SIGABRT => "SIGABRT",
+        libc::SIGBUS => "SIGBUS",
+        libc::SIGFPE => "SIGFPE",
+        libc::SIGKILL => "SIGKILL",
+        libc::SIGUSR1 => "SIGUSR1",
+        libc::SIGSEGV => "SIGSEGV",
+        libc::SIGUSR2 => "SIGUSR2",
+        libc::SIGPIPE => "SIGPIPE",
+        libc::SIGALRM => "SIGALRM",
+        libc::SIGTERM => "SIGTERM",
+        libc::SIGCHLD => "SIGCHLD",
+        libc::SIGCONT => "SIGCONT",
+        libc::SIGSTOP => "SIGSTOP",
+        libc::SIGTSTP => "SIGTSTP",
+        libc::SIGTTIN => "SIGTTIN",
+        libc::SIGTTOU => "SIGTTOU",
+        libc::SIGXCPU => "SIGXCPU",
+        libc::SIGXFSZ => "SIGXFSZ",
+        libc::SIGVTALRM => "SIGVTALRM",
+        libc::SIGPROF => "SIGPROF",
+        libc::SIGWINCH => "SIGWINCH",
+        libc::SIGIO => "SIGIO",
+        libc::SIGSYS => "SIGSYS",
+        _ => "SIG?",
+    }
+}
+
+/// PROVE FIRST (G-810): a child killed by SIGTERM and one by SIGKILL
+/// through the same reporting path the chord's error and the driver's
+/// line use. Today both read `-1` (the fold); after the fix each
+/// names its signal.
+#[test]
+fn g810_a_child_killed_by_signal_names_the_signal() {
+    for (signal, name) in [(libc::SIGTERM, "SIGTERM"), (libc::SIGKILL, "SIGKILL")] {
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -{signal} $$"))
+            .spawn()
+            .expect("spawn the killed child");
+        let status = child.wait().expect("wait the killed child");
+        let cause = death_cause(&status);
+        assert!(
+            cause.contains(&format!("signal {signal}")) && cause.contains(name),
+            "a death by {name} must name the signal (number + name), got: {cause:?}"
+        );
+        let chord_error = format!("exit chord exited with {cause}");
+        assert!(
+            chord_error.contains(name),
+            "the chord's error names the signal: {chord_error:?}"
+        );
+    }
+}
+
 /// Drive one seed's full key sequence against a fresh child, checking
 /// every invariant after every key. `Err` carries the dump path.
 #[allow(clippy::too_many_lines)]
@@ -1127,14 +1222,18 @@ async fn fuzz_one(seed: u64, keys: usize) -> Result<(), String> {
         exitish_window = if action.exitish { 0 } else { exitish_window + 1 };
 
         // (a) alive — running, or an intended, panic-free exit.
-        match pty.exit_code() {
+        match pty.exit_status() {
             None => {}
-            Some(code) => {
+            Some(status) => {
+                let code = exit_code_of(&status);
                 let capture = pty.capture();
                 let panicked = capture.windows(8).any(|w| w == b"panicked");
                 if code != 0 || panicked || exitish_window > 3 {
+                    // G-810: the death's cause — the exit code, or the
+                    // signal (number + name + the core-dump flag) that
+                    // killed the child; never the folded `-1` alone.
                     let why = if code != 0 {
-                        format!("exited with code {code}")
+                        format!("exited with {}", death_cause(&status))
                     } else if panicked {
                         "output contains a panic".to_owned()
                     } else {
@@ -1428,9 +1527,13 @@ fn exit_protocol(pty: &mut FuzzPty) -> Result<(), String> {
     pty.type_key(b"\x18q");
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
-        match pty.exit_code() {
-            Some(0) => return Ok(()),
-            Some(code) => return Err(format!("exit chord exited with code {code}")),
+        match pty.exit_status() {
+            Some(status) if status.code() == Some(0) => return Ok(()),
+            // G-810: a death by signal reports the signal (number +
+            // name + the core-dump flag), not the folded `-1`.
+            Some(status) => {
+                return Err(format!("exit chord exited with {}", death_cause(&status)))
+            }
             None => std::thread::sleep(Duration::from_millis(50)),
         }
     }
