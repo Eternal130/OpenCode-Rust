@@ -18,6 +18,34 @@
 //!
 //! Hermetic: pre-staged copy of the read-only live install (skips
 //! without it or bun); no network (the session port stub answers).
+//!
+//! G-808 (lane stab2): two contracts this file's assertions ride.
+//! * **The machine's `/tmp`** — the plugin's v2 config watcher
+//!   (`src/v2/config-watch.ts` in oh-my-opencode-slim) watches the
+//!   PROJECT-CONFIG ancestors, and for the v2 host flavor that list
+//!   walks every directory up to `/` (`getProjectConfigDirectories`
+//!   with `hostFlavor === "v2"` never stops at `.git`); bun's
+//!   `fs.watch` implementation recursively enumerates AND OPENS every
+//!   entry of each watched directory, so any `/tmp/code-<uuid>` IDE
+//!   socket in the walk's path answers ENXIO (the ledger's RL-3
+//!   `uncaughtException: ENXIO … open '/tmp/code-…'`) and the walk's
+//!   reach scales with the machine's `/tmp`. The plugin gates that
+//!   walk on `OPENCODE_DISABLE_PROJECT_CONFIG` — `boot()` sets it, so
+//!   the guest's view of the machine's `/tmp` is isolated (strace:
+//!   zero inotify watches and zero `/tmp` child opens with the flag,
+//!   thousands without) while the USER config search inside the
+//!   sandbox stays live.
+//! * **G-28's structural section shape** — the sidebar bridge's
+//!   structural flatten (`flattenRenderTree`'s default policy,
+//!   `6eb9a6ab`) models the plugin's box metrics (border +
+//!   paddingTop/Bottom + per-child marginTop) as BLANK rows and hands
+//!   every rendered line back as a row with an EMPTY title
+//!   (channel-8-verified EXACT against the reference's grids). The
+//!   SA-F5 assertions therefore pin the header, the version badge and
+//!   the padded roster in the ROWS — the pre-G-28 `title` carried the
+//!   header, and that contract went stale when the structural policy
+//!   landed (the tests were silently skipping on the missing npm
+//!   stamp at the time, so the staleness only surfaced 2026-11-23).
 
 mod common;
 
@@ -107,6 +135,14 @@ fn boot(name: &str) -> Option<PluginHost> {
             ("XDG_CONFIG_HOME".to_owned(), sandbox.join("config").display().to_string()),
             ("HOME".to_owned(), sandbox.join("home").display().to_string()),
             ("OC_PLUGIN_TEST_SANDBOX".to_owned(), sandbox.display().to_string()),
+            // G-808: the site that opened the foreign IDE socket — the
+            // plugin's v2 config watcher walking the project-config
+            // ancestors (v2 flavor: up to `/`) through bun's fs.watch,
+            // which opens every entry it enumerates — reads this
+            // variable (isProjectConfigDisabled). Setting it isolates
+            // the guest's view of the machine's /tmp: the watcher only
+            // covers the sandbox's own config dir afterwards.
+            ("OPENCODE_DISABLE_PROJECT_CONFIG".to_owned(), "true".to_owned()),
         ],
         registration_timeout: Duration::from_secs(60),
         dispatch_timeout: Duration::from_secs(15),
@@ -149,9 +185,11 @@ impl SessionPort for NullSessionPort {
     }
 }
 /// The acceptance: the REAL plugin's sidebar section lands on the
-/// UI-request queue — title carrying the "OMO-Slim" header, rows
-/// carrying its agent list (the fallback roster when no config
-/// preset is present: explorer/librarian/…/fixer).
+/// UI-request queue — the section's ROWS carrying the "OMO-Slim"
+/// header line and its agent list (the fallback roster when no config
+/// preset is present: explorer/librarian/…/fixer). G-28's structural
+/// flatten hands every rendered line back as a row (border/padding
+/// blanks included) with an empty title — the header is a ROW.
 #[test]
 fn flagship_sidebar_section_materializes_from_the_real_plugin() {
     let Some(host) = boot("flagship-sidebar") else { return };
@@ -172,8 +210,15 @@ fn flagship_sidebar_section_materializes_from_the_real_plugin() {
         std::thread::sleep(Duration::from_millis(100));
     }
     let (title, rows) = section.expect("the real plugin's sidebar section landed");
-    assert!(title.contains("OMO-Slim"), "the header row renders: {title:?}");
-    assert!(rows.iter().any(|row| row.contains("explorer")), "the agent roster renders: {rows:?}");
+    assert!(
+        rows.iter().any(|row| row.contains("OMO-Slim")),
+        "the header row renders (G-28 structural shape, the title is the blank border line): \
+         title={title:?} rows={rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("explorer")),
+        "the agent roster renders: {rows:?}"
+    );
     // Every row is a sane single-line label (the tree walk flattened,
     // not interleaved).
     for row in &rows {
@@ -221,13 +266,19 @@ fn flagship_sidebar_renders_plugin_version_and_padded_columns() {
         std::thread::sleep(Duration::from_millis(100));
     }
     let (title, rows) = section.expect("the real plugin's sidebar section landed");
-    // The badge is the PLUGIN's version (meta.version — the plugin's
-    // package.json), never the app version the host runs under.
+    // The structural shape (G-28): every rendered line is a row; the
+    // badge is the PLUGIN's version (meta.version — the plugin's
+    // package.json) riding the HEADER row, never the app version the
+    // host runs under.
+    let header = rows.iter().find(|row| row.contains("OMO-Slim")).expect("the header row");
     assert!(
-        title.contains(&format!("v{version}")),
-        "the badge shows the plugin's own version {version}: {title:?}"
+        header.contains(&format!("v{version}")),
+        "the badge shows the plugin's own version {version}: header={header:?} (rows={rows:?})"
     );
-    assert!(!title.contains("2.0.24-rust"), "the app version must not leak: {title:?}");
+    assert!(
+        !rows.iter().any(|row| row.contains("2.0.24-rust")),
+        "the app version must not leak: {rows:?}"
+    );
     // The compact agent rows: every row pads to the SAME width with
     // the model column right-aligned (the ref's materialized shape).
     let agent_rows: Vec<&String> =
@@ -242,11 +293,11 @@ fn flagship_sidebar_renders_plugin_version_and_padded_columns() {
         );
     }
     // The header badge right-aligns on the SAME edge (the
-    // space-between header): the title's width equals the rows'.
+    // space-between header): the header's width equals the rows'.
     assert_eq!(
-        title.chars().count(),
+        header.chars().count(),
         widths[0],
-        "the header's badge right-aligns on the rows' edge: {title:?} vs {:?}",
+        "the header's badge right-aligns on the rows' edge: {header:?} vs {:?}",
         agent_rows[0]
     );
     // The name/model gap is PADDED (multi-space), not the legacy
