@@ -346,6 +346,90 @@ fn walkdir_shallow(root: &Path) -> Vec<std::fs::DirEntry> {
     out
 }
 
+/// G-827/G-826 — a pure-Rust sha256 (the harness takes no test-crate
+/// deps; the digest pins need one). Standard FIPS 180-4.
+fn sha256_hex(bytes: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut message = bytes.to_vec();
+    let bit_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX) * 8;
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_be_bytes());
+    for block in message.chunks(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in block.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choose = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(choose)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(majority);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state = [
+            state[0].wrapping_add(a),
+            state[1].wrapping_add(b),
+            state[2].wrapping_add(c),
+            state[3].wrapping_add(d),
+            state[4].wrapping_add(e),
+            state[5].wrapping_add(f),
+            state[6].wrapping_add(g),
+            state[7].wrapping_add(h),
+        ];
+    }
+    let mut out = String::with_capacity(64);
+    for word in state {
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
+
+/// G-827 — sha256 of a file's bytes (the digest pins' input).
+fn sha256_file(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(sha256_hex(&bytes))
+}
+
 /// One `.test-logs` artifact file per harness instance.
 /// G-599 (iv)b/WP4 — the stamp is unix MILLISECONDS plus the pid
 /// (`t9-{tag}-{millis}-{pid}-t9w1.log`): two gateways of one family
@@ -379,19 +463,91 @@ fn log_file(tag: &str) -> PathBuf {
 /// serial surface is pure scheduling cost, not CPU saturation.
 ///
 /// OPT-IN SHARDING: `T9_LANE_SHARDS=<N>` (N ≥ 2) splits the lock
-/// into N files keyed by the test process's pid — within a shard,
-/// tests still serialize; across shards, legs run concurrently on
-/// their own isolated sandboxes. Default (unset/1) is byte-identical
-/// to the historical single lock. Known residual risks when sharded
-/// (documented, not guarded): (a) the pid-derived daemon port can
-/// collide across concurrent processes (bind conflict fails that leg
-/// only; retry=1 recovers); (b) fixed `settle()` sleeps see ~N×
-/// ambient load — the wait-bound profile measured in va7 leaves
-/// ample quota headroom at N=2; (c) the w13x_* bootstrap tests only
-/// write their corpus in record mode (corpora are committed, so the
-/// battery never writes).
+/// into N files. G-824 (rig2): a rig takes the FIRST FREE shard — a
+/// non-blocking try-lock over shard0..N-1 — and falls back to the
+/// BLOCKING flock on the pid-keyed shard only when all N are busy
+/// (oversubscription still serializes; the pid-keyed pick is the
+/// documented fallback order, pinned by
+/// `g824_lane_lock_takes_the_first_free_shard`). The pid-keyed
+/// scheme this replaces hashed the test's pid into one shard, so
+/// one start in four WAITED on a same-shard co-runner with the wait
+/// counted as the test's self-time (13 % of the anchors run's pair
+/// self-time, the rig1 audit's reconstruction) — every slow-test
+/// baseline was polluted by pure scheduling. Default (unset/1) is
+/// byte-identical to the historical single lock. Known residual
+/// risks when sharded (documented, not guarded): (a) the
+/// managed-daemon ports can collide across concurrent processes
+/// (bind conflict fails that leg only; retry=1 recovers); (b) fixed
+/// `settle()` sleeps see ~N× ambient load — the wait-bound profile
+/// measured in va7 leaves ample quota headroom at N=2; (c) the
+/// w13x_* bootstrap tests only write their corpus in record mode
+/// (corpora are committed, so the battery never writes).
+///
+/// The wait a rig spent in the blocking fallback is recorded
+/// (G-826's `rig` block carries it as `lane_lock.waited_ms`).
 pub struct LaneGuard {
     _file: File,
+    shard: u32,
+}
+
+/// G-824 — the shard CHOICE (pure; the fallback-order pin): the
+/// first FREE shard in 0..N-1, else the pid-keyed shard when every
+/// shard is held. Oversubscription serializes on the pid-keyed pick.
+fn pick_shard(shards: u32, held: &[bool], pid: u32) -> u32 {
+    let first_free = held.iter().position(|busy| !busy).map_or(pid % shards, |free| free as u32);
+    debug_assert!(first_free < shards.max(1));
+    first_free
+}
+
+/// G-826/G-824 — the lane-lock acquisition this process made:
+/// (shards, shard, waited_ms). Read by the `rig` block of every
+/// export.
+static LANE_LOCK_STATE: std::sync::Mutex<Option<(u32, u32, u128)>> = std::sync::Mutex::new(None);
+
+fn record_lane_lock(shards: u32, shard: u32, waited_ms: u128) {
+    *LANE_LOCK_STATE.lock().expect("lane lock state") = Some((shards, shard, waited_ms));
+}
+
+/// The lane-lock acquisition record (the `rig` block's input).
+fn lane_lock_state() -> Option<(u32, u32, u128)> {
+    *LANE_LOCK_STATE.lock().expect("lane lock state")
+}
+
+/// G-824 — the lock acquisition against an explicit dir (the unit
+/// legs run against a temp dir; `lane_lock` passes `/tmp/opencode`):
+/// try-lock shard0..N-1 non-blocking, take the first free; when all
+/// N are busy, BLOCK on the pid-keyed shard. Returns the held file,
+/// the shard index, and the milliseconds spent waiting.
+fn acquire_lane_lock(dir: &Path, shards: u32, pid: u32) -> (File, u32, u128) {
+    if shards <= 1 {
+        let path = dir.join("t9w1-realchain.lock");
+        let file = File::create(&path).unwrap_or_else(|_| panic!("open {}", path.display()));
+        let started = Instant::now();
+        unsafe {
+            let rc = libc::flock(file.as_raw_fd(), libc::LOCK_EX);
+            assert_eq!(rc, 0, "flock {}", path.display());
+        }
+        return (file, 0, started.elapsed().as_millis());
+    }
+    for shard in 0..shards {
+        let path = dir.join(format!("t9w1-realchain.shard{shard}.lock"));
+        let Ok(file) = File::create(&path) else { continue };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return (file, shard, 0);
+        }
+    }
+    // All N busy — oversubscription: block on the pid-keyed shard
+    // (tests still serialize, never a correctness issue).
+    let shard = pid % shards;
+    let path = dir.join(format!("t9w1-realchain.shard{shard}.lock"));
+    let file = File::create(&path).unwrap_or_else(|_| panic!("open {}", path.display()));
+    let started = Instant::now();
+    unsafe {
+        let rc = libc::flock(file.as_raw_fd(), libc::LOCK_EX);
+        assert_eq!(rc, 0, "flock {}", path.display());
+    }
+    (file, shard, started.elapsed().as_millis())
 }
 
 #[must_use]
@@ -401,23 +557,78 @@ pub fn lane_lock() -> LaneGuard {
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|shards| *shards > 0)
         .unwrap_or(1);
-    let name = if shards == 1 {
-        "t9w1-realchain.lock".to_owned()
-    } else {
-        // pid-keyed shard: each nextest test is its own process, so
-        // this distributes legs uniformly across the shards without
-        // threading a tag through every call site. Two legs landing
-        // in the same shard just serialize — never a correctness
-        // issue.
-        format!("t9w1-realchain.shard{}.lock", std::process::id() % shards)
-    };
-    let path = Path::new("/tmp/opencode").join(&name);
-    let file = File::create(&path).unwrap_or_else(|_| panic!("open {}", path.display()));
-    unsafe {
-        let rc = libc::flock(file.as_raw_fd(), libc::LOCK_EX);
-        assert_eq!(rc, 0, "flock {}", path.display());
-    }
-    LaneGuard { _file: file }
+    let (file, shard, waited_ms) = acquire_lane_lock(Path::new("/tmp/opencode"), shards, std::process::id());
+    record_lane_lock(shards, shard, waited_ms);
+    LaneGuard { _file: file, shard }
+}
+
+// ---------------------------------------------------------------------------
+// G-892 (rig2) — the child-env ALLOW-LIST
+// ---------------------------------------------------------------------------
+
+/// G-892 (rig2) — a variable reaches an end only when the harness
+/// lists it here. The CENSUS (the enumeration both builders are built
+/// on; "reads" = explicit env reads in the shipped code — implicit
+/// runtime reads noted):
+///
+/// READ by BOTH ends (ref `process.env.X` under packages/*/src; port
+/// `std::env::var("X")` under crates/*/src):
+///   * `PATH` — binary resolution/exec (allowed: the children exec
+///     helpers through it; the ref's `which` scans it and the sandbox
+///     bin dir is prepended by `env_ref`).
+///   * `SHELL` — the bash tool's shell choice (allowed: passed through
+///     by the old deny-list too; the dev box and the CI runners agree
+///     on `/bin/bash`).
+///   * `TERM` — terminal type (NOT listed: `Sandbox::env` PINS it to
+///     `xterm-256color` for every child; the host value never reaches
+///     an end).
+///   * `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `COLORTERM`,
+///     `COLORFGBG`, `ZED_TERM`, `TMUX`, `STY`, `ZDOTDIR`, `DISPLAY` —
+///     the terminal-detection family, read by both ends'
+///     skill-report terminal probe (`skill.ts:82-84` /
+///     `engine/skills.rs:199-204`). DELIBERATELY NOT passed: these are
+///     machine-dependent inputs the rig PINS to "unset" — both ends
+///     print the same unavailability line instead of the host
+///     terminal's identity (the planted-`COLORTERM` leg is the pin's
+///     prove: it reaches NEITHER end).
+///   * `EDITOR` / `VISUAL` — NOT passed (unset on dev boxes and CI;
+///     both ends fall back to their own defaults — the rig pins the
+///     editor surface).
+///   * `PWD` — NOT passed (the mini entrypoints prefer `$PWD`; the
+///     harness pins `PWD` explicitly on every mini spawn, and the full
+///     TUIs resolve their root from the cwd — a stale host `$PWD`
+///     never reaches an end).
+///   * `NO_COLOR` — NOT passed (unset in every gate; the rig pins the
+///     color surface).
+///   * `CI` — NOT passed on the port side (the port's noninteractive
+///     permission-prompt gate reads it, oc-cli
+///     run/noninteractive.rs:397); the REF side gets an
+///     explicit `CI=1` from `env_ref` for a different reason (G-896:
+///     it is the verified Bun 1.4.2 TTY-progress kill-switch, and the
+///     reference's own code never reads it).
+///   * `NODE_ENV` — NOT passed (the harness sets `production` on the
+///     ref children itself).
+///   * `TZ` — read by the port's clock formatting; NOT passed (unset
+///     in every gate; the rig pins the timezone surface).
+///   * `LANG` / `LC_*` / `LANGUAGE` — implicit locale reads (the
+///     ref's Intl); ALLOWED (the old deny-list passed them too — the
+///     anchors' byte-identity depends on the locale reaching both
+///     ends unchanged).
+///   * `OC_PLUGIN_BUN` — the port's bun-manager override
+///     (bunman.rs:45). ALLOWED: the CI anchors job provisions the
+///     port's plugin bun this way and its value must reach the port
+///     children (ci.yml sets it at step level).
+///   * provider credentials (`AWS_*`, `GOOGLE_*`, `GITLAB_*`,
+///     `SNOWFLAKE_*`, `OTEL_*`, …) — read by both ends' provider
+///     layers; NOT passed (the sandbox's replay provider carries its
+///     own key; real-user credentials must never reach a rig child).
+///   * `BUN_INSTALL`, `DBUS_*`, `XDG_RUNTIME_DIR`, `XDG_SESSION_*`,
+///     `SSH_*`, `JAVA_HOME`, proxy vars, … — not read by either end;
+///     NOT passed (host session noise; the rig's loopback traffic
+///     must never route through a host proxy).
+fn host_env_allowed(key: &str) -> bool {
+    matches!(key, "PATH" | "SHELL" | "LANG" | "LANGUAGE" | "OC_PLUGIN_BUN")
+        || key.starts_with("LC_")
 }
 
 // ---------------------------------------------------------------------------
@@ -504,27 +715,46 @@ impl Sandbox {
     }
 
     /// Scrubbed child env: sandbox vars in, real-user OPENCODE_* out.
+    ///
+    /// G-892 (rig2): the scrub is an ALLOW-LIST — a variable reaches
+    /// the child only when the harness lists it. The census (both
+    /// codebases' environment reads; the full table lives on
+    /// [`allowed_host_env_keys`]) replaced the old deny-list, which
+    /// passed EVERYTHING but `OPENCODE*`/`HOME`/`XDG_*` — a shell
+    /// variable (`COLORTERM`, `TERM_PROGRAM`, `EDITOR`, proxy or
+    /// credential vars) silently reached both engines and moved the
+    /// rig between machines. The deliberately PINNED vars (read by
+    /// both ends but never passed: the terminal-detection family —
+    /// deterministic across machines) are documented on the
+    /// allow-list function.
     #[must_use]
     pub fn command(&self, program: &Path) -> Command {
         let mut cmd = Command::new(program);
         cmd.env_clear();
         for (key, value) in std::env::vars() {
-            // Keep PATH/locale so the binary can exec python-free helpers;
-            // drop everything OPENCODE_* (never inherit real creds/config).
-            if key.starts_with("OPENCODE") || key == "HOME" || key.starts_with("XDG_") {
-                continue;
+            if host_env_allowed(&key) {
+                cmd.env(key, value);
             }
-            cmd.env(key, value);
         }
         for (key, value) in self.env() {
             cmd.env(key, value);
         }
         // G-798 — the port side runs the ONE pinned ripgrep through
-        // the product's own override (ripgrep_runner's resolution
-        // order reads OPENCODE_RG_PATH first), passed the way
-        // OC_PLUGIN_BUN is: an explicit product env key the harness
-        // sets on the child. Absent (fetch unavailable): the port
-        // resolves rg by its own order, as today.
+        // the product's own override: `OPENCODE_RG_PATH`, the env
+        // seam of the port's resolution order
+        // (crates/oc-core/src/tool/ripgrep_runner.rs — env override
+        // FIRST, then bundled/PATH/global-cache/download). This is a
+        // PORT-ONLY seam: the reference has no equivalent env key —
+        // its resolver is `findExecutable` = `which(name, undefined,
+        // global.bin)` (binary.ts:38), i.e. a PATH lookup asked FIRST
+        // (binary.ts:98-99), which is why the REF end gets the staged
+        // bin dir PREPENDED to its PATH (env_ref) instead of an env
+        // key. (The comment this replaces claimed the key is passed
+        // the way `OC_PLUGIN_BUN` is — a product env key the realchain
+        // harness sets; the realchain harness sets no such key: the
+        // only OC_PLUGIN_BUN setter under crates/oc-tui/tests is
+        // pty_g457_omo.rs — the allow-list passes the CI-provisioned
+        // value through, it does not originate one.)
         if let Some(rg) = pinned_rg() {
             cmd.env("OPENCODE_RG_PATH", &rg);
         }
@@ -577,7 +807,15 @@ impl Sandbox {
         std::fs::create_dir_all(path.parent().unwrap()).expect("config dir");
         std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap())
             .unwrap_or_else(|e| panic!("write config: {e}"));
-        // Unique daemon port per sandbox (service.json — `ServiceConfig.Info.port`).
+        self.write_service_config();
+    }
+
+    /// g773 (rig2 tidy) — the sandbox's `service.json`
+    /// (`ServiceConfig.Info.port`, unique daemon port per sandbox):
+    /// the same five lines `write_config_ext` always carried, extracted
+    /// so the boot path (`service_start_with_env` — a caller that
+    /// skipped the config step) writes the exact same shape.
+    fn write_service_config(&self) {
         let service = serde_json::json!({ "port": self.service_port });
         let service_path = self.root.join("xdg-config/opencode-rust/service.json");
         std::fs::create_dir_all(service_path.parent().unwrap()).expect("service config dir");
@@ -665,11 +903,141 @@ pub fn sandbox(tag: &str, gateway_port: u16) -> Sandbox {
     }
 }
 
-/// va8: adaptive managed-daemon port for the rust sandbox — hashed base
-/// in the 20000-40000 band, walk past any incumbent listener, pin to a
-/// file in the sandbox root (the `ref_service_port` pattern). Distinct
-/// sandbox roots hash to distinct bases; a walking step only happens on
-/// a genuine incumbent.
+/// G-845 (rig2) — the kernel's live ephemeral port range (the source
+/// ports outgoing connections take): read from
+/// `/proc/sys/net/ipv4/ip_local_port_range`. FALLBACK for an
+/// unreadable range (ESTABLISHED by this lane): the Linux default
+/// `(32768, 60999)` — the historical value on this class of box; the
+/// bands derived below stay valid under it.
+fn ephemeral_port_range() -> (u32, u32) {
+    let fallback = (32_768, 60_999);
+    let Ok(text) = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range") else {
+        return fallback;
+    };
+    let mut parts = text.split_whitespace();
+    match (parts.next().and_then(|v| v.parse::<u32>().ok()), parts.next().and_then(|v| v.parse::<u32>().ok()))
+    {
+        (Some(low), Some(high)) if low >= 1024 && high > low => (low, high),
+        _ => fallback,
+    }
+}
+
+/// G-845 (rig2) — the two managed-service bands, derived at rig
+/// construction from the live ephemeral range and kept STRICTLY BELOW
+/// its low end (the ends stay disjoint): the rust band
+/// `[low-20000, low-10000)`, the ref band `[low-10000, low)`. The old
+/// bands sat INSIDE the range (rust 20000-40000, ref 50000-60000) and
+/// each port pick's probe socket was DROPPED before the managed
+/// server bound — a loopback connection's SOURCE port could take the
+/// port first (the kernel rule: an ESTABLISHED connection with source
+/// port P makes a later `listen` on P fail EADDRINUSE), the reference's
+/// server then exited 1 (`Managed service port <port> … is already in
+/// use by another process`, CI run 4643089401's flaky) and the pair
+/// test failed its precondition without recording who held the port.
+/// Below the ephemeral low end the kernel never hands out source
+/// ports, so the race is structurally impossible; the bind-probe walk
+/// stays for genuine incumbents (code-server and friends live in the
+/// 30000-40000 span the ref band's lower half overlaps). The low end
+/// is clamped at 22000 so the derivation stays non-degenerate under
+/// unusual kernel configs.
+fn service_port_bands() -> ((u32, u32), (u32, u32)) {
+    let (low, _high) = ephemeral_port_range();
+    let low = low.max(22_000);
+    ((low - 20_000, low - 10_000), (low - 10_000, low))
+}
+
+/// The rust managed-daemon band (see [`service_port_bands`]).
+fn rust_service_band() -> (u32, u32) {
+    service_port_bands().0
+}
+
+/// The ref managed-daemon band (see [`service_port_bands`]).
+fn ref_service_band() -> (u32, u32) {
+    service_port_bands().1
+}
+
+/// G-845 (rig2) — WHO holds a port: every socket row of
+/// `/proc/net/tcp{,6}` bound to `port`, with its kernel state name,
+/// the owning pid (found by matching `socket:[inode]` under
+/// `/proc/<pid>/fd`) and that pid's cmdline — the `orphan_daemon`
+/// guard's reader shape (a /proc walk + exact-cmdline check), in
+/// Rust, for the failure path's panic message. A managed server that
+/// is not up by its budget prints this, so the precondition failure
+/// names the port's owner instead of failing silently.
+#[must_use]
+pub fn port_owner_report(port: u16) -> String {
+    const STATES: &[(&str, &str)] = &[
+        ("01", "ESTABLISHED"),
+        ("02", "SYN_SENT"),
+        ("03", "SYN_RECV"),
+        ("04", "FIN_WAIT1"),
+        ("05", "FIN_WAIT2"),
+        ("06", "TIME_WAIT"),
+        ("07", "CLOSE"),
+        ("08", "CLOSE_WAIT"),
+        ("09", "LAST_ACK"),
+        ("0A", "LISTEN"),
+        ("0B", "CLOSING"),
+        ("0C", "NEW_SYN_RECV"),
+    ];
+    let port_hex = format!("{port:04X}");
+    let mut owners = Vec::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(text) = std::fs::read_to_string(table) else { continue };
+        for line in text.lines().skip(1) {
+            let mut fields = line.split_whitespace();
+            let (Some(_sl), Some(local), Some(_rem), Some(state)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            if !local.ends_with(&format!(":{port_hex}")) {
+                continue;
+            }
+            let inode = fields.nth(5).unwrap_or_default().to_owned();
+            let state_name = STATES
+                .iter()
+                .find(|(code, _)| *code == state)
+                .map_or(state, |(_, name)| *name);
+            owners.push(format!("state {state_name} (inode {inode})"));
+            // The owning pid: a /proc scan for the socket inode.
+            if let Ok(entries) = std::fs::read_dir("/proc") {
+                for entry in entries.flatten() {
+                    let pid_dir = entry.path();
+                    let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok())
+                    else {
+                        continue;
+                    };
+                    let Ok(fds) = std::fs::read_dir(pid_dir.join("fd")) else { continue };
+                    let wanted = format!("socket:[{inode}]");
+                    let holds = fds.flatten().any(|fd| {
+                        std::fs::read_link(fd.path())
+                            .is_ok_and(|target| target.to_string_lossy() == wanted)
+                    });
+                    if holds {
+                        let cmdline = std::fs::read_to_string(pid_dir.join("cmdline"))
+                            .map(|text| text.replace('\0', " ").trim().to_owned())
+                            .unwrap_or_else(|_| "<unreadable cmdline>".into());
+                        owners.push(format!("pid {pid}: {cmdline}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if owners.is_empty() {
+        format!("port {port}: no socket row in /proc/net/tcp{{,6}} (the holder already closed it)")
+    } else {
+        format!("port {port}: {}", owners.join("; "))
+    }
+}
+
+/// va8 + G-845: adaptive managed-daemon port for the rust sandbox —
+/// hashed base in the rust band (STRICTLY BELOW the kernel's ephemeral
+/// range), walk past any incumbent listener, pin to a file in the
+/// sandbox root (the `ref_service_port` pattern). Distinct sandbox
+/// roots hash to distinct bases; a walking step only happens on a
+/// genuine incumbent.
 fn adaptive_service_port(root: &Path) -> u16 {
     use std::hash::{Hash, Hasher};
     let pin = root.join(".rust-service-port");
@@ -678,17 +1046,23 @@ fn adaptive_service_port(root: &Path) -> u16 {
             return port;
         }
     }
+    let (band_low, band_high) = rust_service_band();
+    let width = band_high - band_low;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     root.hash(&mut hasher);
-    let mut port = 20_000 + (hasher.finish() % 20_000) as u16;
+    let mut port = band_low + (hasher.finish() % width) as u32;
     for _ in 0..10_000 {
         if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
             std::fs::write(&pin, port.to_string()).expect("pin rust service port");
-            return port;
+            return port as u16;
         }
-        port = if port >= 39_999 { 20_000 } else { port + 1 };
+        port = band_low + ((port + 1 - band_low) % width);
     }
-    panic!("no free rust service port in 20000-40000 for {}", root.display());
+    panic!(
+        "no free rust service port in {band_low}-{band_high} for {} (incumbents: {})",
+        root.display(),
+        port_owner_report(port as u16)
+    );
 }
 
 /// Prepend `dir` to a prepared command's PATH (the W7 shim lane: the
@@ -1517,16 +1891,11 @@ pub fn service_start_with_env(sandbox: &Sandbox, extra_env: &[(String, String)])
     // (CI runs 46386498383 and 46392493674: `Managed service port 52568
     // … is already in use by another process`, 20 s a try, then a daemon
     // outlived its test). Write the pin when the config step did not run;
-    // callers that wrote their own config keep it.
+    // callers that wrote their own config keep it (g773 rig2 tidy: the
+    // same extracted `write_service_config` both paths share).
     let service_config = sandbox.root.join("xdg-config/opencode-rust/service.json");
     if !service_config.is_file() {
-        std::fs::create_dir_all(service_config.parent().unwrap()).expect("service config dir");
-        std::fs::write(
-            &service_config,
-            serde_json::to_string_pretty(&serde_json::json!({ "port": sandbox.service_port }))
-                .unwrap(),
-        )
-        .unwrap_or_else(|e| panic!("write service config: {e}"));
+        sandbox.write_service_config();
     }
     // G-773: the guarded constructor — the daemon boot is a
     // production-binary spawn.
@@ -1587,10 +1956,15 @@ pub fn service_start_with_env(sandbox: &Sandbox, extra_env: &[(String, String)])
     // Let `service start` finish its probe (prints the URL, exits 0).
     let _ = child.wait();
     let url = url.unwrap_or_else(|| {
+        // G-845: a managed server that is not up by its budget prints
+        // the port's owner (socket state, pid, cmdline) — the
+        // precondition failure names who held the port.
         panic!(
-            "the managed server never registered; {}",
+            "the managed server never registered on port {} (owner: {}); {}",
+            sandbox.service_port,
+            port_owner_report(sandbox.service_port),
             early_exit.as_deref().unwrap_or("no early exit observed")
-        )
+        );
     });
     let password =
         sandbox.registration().get("password").and_then(|v| v.as_str()).map(str::to_owned);
@@ -1821,6 +2195,82 @@ fn rg_staging_candidates(
     candidates
 }
 
+/// G-828 (rig2) — what the REFERENCE's own resolution reports for
+/// `rg` under the ref env: the ref's `findExecutable` is
+/// `which("rg", undefined, global.bin)` (binary.ts:38) — `which.ts:6`
+/// joins `PATH + ":" + global.bin`, so the PATH entries are searched
+/// FIRST and the ref's global bin last. The harness's ref child PATH
+/// is [shims (when `sandbox.shim_dir` is set), the staged bin dir,
+/// the host PATH] (`env_ref` + `prepend_path`), and the ref's global
+/// bin under the sandbox is `$XDG_CACHE_HOME/opencode/bin` (the
+/// util/global.ts `bin: path.join(cache, "bin")` mirror). The FIRST
+/// existing `rg` on that list is the binary the ref end runs — the
+/// [G-798] line and the `rig` block report it with its version and
+/// digest (a shadow `rg` in the shim dir — FIRST on the PATH — is
+/// named, not the staged pin).
+fn ref_rg_resolution(sandbox: &Sandbox, bin_dir: &Path) -> ResolvedRg {
+    let mut search: Vec<PathBuf> = Vec::new();
+    if let Some(shims) = &sandbox.shim_dir {
+        search.push(shims.join("shims"));
+    }
+    search.push(bin_dir.to_path_buf());
+    if let Some(path) = std::env::var_os("PATH") {
+        search.extend(
+            std::env::split_paths(&path).filter(|dir| !dir.as_os_str().is_empty()),
+        );
+    }
+    // The ref's global bin (which.ts searches it LAST).
+    let global_bin = sandbox.root.join("xdg-cache/opencode/bin");
+    search.push(global_bin);
+    for dir in search {
+        let candidate = dir.join("rg");
+        if candidate.is_file() {
+            return resolved_rg_of(&candidate);
+        }
+    }
+    ResolvedRg::default()
+}
+
+/// G-828 (rig2) — what the PORT's own resolution reports for `rg`:
+/// the port's pipeline (`crates/oc-core/src/tool/ripgrep_runner.rs`,
+/// the binary.ts:100-136 mirror) is env override → bundled
+/// `<exe_dir>/rg` → PATH → global cache → download. The harness sets
+/// `OPENCODE_RG_PATH` to the pin whenever the pin is live, so the
+/// override resolves the pin; without a pin the mirror walks
+/// bundled/PATH (an exhausted mirror reports `None` — the end would
+/// download, which the harness cannot name).
+fn port_rg_resolution(pinned: Option<&Path>) -> ResolvedRg {
+    if let Some(pin) = pinned {
+        // The env override the harness sets on the port child —
+        // FIRST in the port's order, so it IS the resolution.
+        return resolved_rg_of(pin);
+    }
+    if let Some(bundled) = opencode_bin().parent().map(|dir| dir.join("rg")) {
+        if bundled.is_file() {
+            return resolved_rg_of(&bundled);
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path).filter(|dir| !dir.as_os_str().is_empty()) {
+            let candidate = dir.join("rg");
+            if candidate.is_file() {
+                return resolved_rg_of(&candidate);
+            }
+        }
+    }
+    ResolvedRg::default()
+}
+
+/// One resolved rg entry: path, the version that binary prints, and
+/// its sha256 (the [G-798] line and the `rig` block's fields).
+fn resolved_rg_of(path: &Path) -> ResolvedRg {
+    ResolvedRg {
+        path: Some(path.to_path_buf()),
+        version: rg_version(path),
+        sha256: sha256_file(path),
+    }
+}
+
 /// The first line of `rg --version` (e.g. `ripgrep 15.1.0`), for the
 /// version contracts below.
 #[must_use]
@@ -1845,40 +2295,155 @@ fn rg_release_asset() -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// G-798 — the ONE ripgrep both ends of a paired run use: the
+/// G-798/G-827 — the ONE ripgrep both ends of a paired run use: the
 /// reference's pin (15.1.0), fetched ONCE into the shared cache dir
 /// `/tmp/opencode/t9w1-rg-pin-15.1.0/` (python3 for HTTPS + tar.gz —
 /// no test-crate deps; `ref_stage` warms it at rig setup, outside the
 /// timed window; `Sandbox::command` re-reads the warm cache).
-/// Returns `None` when the fetch is unavailable (offline) — the
-/// caller falls back to [`host_rg_probe_candidates`] and the log
-/// says which build ran.
+///
+/// G-827 (rig2): the pin is DIGEST-pinned — the sha256 of each
+/// platform's release ASSET (verified right after the download) and
+/// of the EXTRACTED binary (verified before the final rename and
+/// again before every USE of the cache) — the port's own bunman
+/// standard (`crates/oc-util/src/bunman.rs:38`: any other bytes are
+/// rejected). The old code verified nothing: the cache was EXECUTED
+/// for `--version` before anything checked what it was (a tampered
+/// or truncated cache entry's version string was believed and staged
+/// for both ends), and the download+extract script accepted any
+/// bytes. A digest MISMATCH now REFUSES — the rig fails naming the
+/// path and both digests, never a silent fallback. `None` (the fetch
+/// unavailable, offline) stays a fallback to
+/// [`host_rg_probe_candidates`], recorded in the pins state: the
+/// rig-sanity assertion at the end of [`ref_stage`] then fails every
+/// pair test unless the opt-out env (`T9_PIN_FALLBACK_REASON`) names
+/// a reason (G-826).
 fn pinned_rg() -> Option<PathBuf> {
     static PIN: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    PIN.get_or_init(fetch_pinned_rg).clone()
+    let staged = PIN.get_or_init(fetch_pinned_rg).clone();
+    // G-827: re-verify the digest before every USE of the cache — a
+    // file swapped in after staging refuses exactly like a bad stage.
+    if let Some(rg) = &staged {
+        if let Some((_asset, _asset_sha, binary_sha)) = rg_pin_digests() {
+            verify_pinned_digest(rg, binary_sha).unwrap_or_else(|message| {
+                panic!("G-827: {message} (delete the cache dir to re-fetch)");
+            });
+        }
+    }
+    staged
+}
+
+/// G-827 — verify a cached/extracted pin file's sha256 against the
+/// pinned value. `Err` carries the refusal message (path + expected +
+/// actual) — the caller panics with it (the rig refuses).
+fn verify_pinned_digest(file: &Path, expected: &str) -> Result<(), String> {
+    match sha256_file(file) {
+        Some(actual) if actual == expected => Ok(()),
+        Some(actual) => Err(format!(
+            "the pinned rg cache {} does not match the pin — expected sha256 {expected}, got \
+             {actual}"
+        )),
+        None => Err(format!(
+            "the pinned rg cache {} is unreadable — expected sha256 {expected}",
+            file.display()
+        )),
+    }
+}
+
+/// G-827 — the digest table: for each platform's release ASSET, the
+/// sha256 of the tar.gz and of the EXTRACTED `rg` binary (captured
+/// from the real downloads, 2026-12-01; the x86_64-linux-musl row
+/// matches the warm cache this lane's prove legs ran against).
+const RG_PIN_SHA256: &[(&str, &str, &str)] = &[
+    // (asset, asset sha256, extracted rg sha256)
+    (
+        "ripgrep-15.1.0-x86_64-unknown-linux-musl",
+        "1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599",
+        "ebeaf56f8a25e102e9419933423738b3a2a613a444fd749d695e15eba53f71f2",
+    ),
+    (
+        "ripgrep-15.1.0-aarch64-unknown-linux-gnu",
+        "2b661c6ef508e902f388e9098d9c4c5aca72c87b55922d94abdba830b4dc885e",
+        "968cabe8efed72fd8fd482cb76b6084fcb695fc5293af7fb62296b02f487fb69",
+    ),
+    (
+        "ripgrep-15.1.0-x86_64-apple-darwin",
+        "64811cb24e77cac3057d6c40b63ac9becf9082eedd54ca411b475b755d334882",
+        "3bafa7e6ee51ba3ac4ed065883484a309be09b26ea6dad561ae4049bfe049c50",
+    ),
+    (
+        "ripgrep-15.1.0-aarch64-apple-darwin",
+        "378e973289176ca0c6054054ee7f631a065874a352bf43f0fa60ef079b6ba715",
+        "4fdf1d8365af224bc70e3c1490d8461d859c37cc70e739a11e987af0215f3e94",
+    ),
+];
+
+/// G-827 — this host's digest row: (asset, asset sha256, extracted
+/// binary sha256). `None` on a platform the pin does not carry —
+/// then the pin cannot be verified here and the rig falls back with
+/// a recorded reason (never an unverified execution).
+fn rg_pin_digests() -> Option<(&'static str, &'static str, &'static str)> {
+    let (asset, _extension) = rg_release_asset()?;
+    RG_PIN_SHA256.iter().find(|(name, _, _)| *name == asset).copied()
 }
 
 fn fetch_pinned_rg() -> Option<PathBuf> {
     let dir = Path::new("/tmp/opencode").join(format!("t9w1-rg-pin-{RG_PIN_VERSION}"));
     let rg = dir.join("rg");
-    if rg.is_file() && rg_version(&rg).as_deref().is_some_and(is_pin_version) {
+    // G-827: the cache is verified by DIGEST, BEFORE any execution —
+    // the version string is read only after the bytes pass the pin.
+    if rg.is_file() {
+        let Some((asset, _asset_sha, binary_sha)) = rg_pin_digests() else {
+            let reason = "no pinned sha256 row for this platform — the cache cannot be \
+                          verified, refusing to execute it"
+                .to_owned();
+            record_rg_fallback(reason.clone());
+            eprintln!("[G-798] rg pin: {reason}; falling back to the host probe");
+            return None;
+        };
+        if let Err(message) = verify_pinned_digest(&rg, binary_sha) {
+            panic!(
+                "G-827: {message} (asset {asset}; delete {} to re-fetch)",
+                dir.display()
+            );
+        }
+        // Digest passed — reading the version is now safe.
+        let version = rg_version(&rg);
+        record_rg_pin(&rg, binary_sha, version.as_deref());
+        eprintln!("[G-798] rg pin: cache verified ({binary_sha}) — {version:?}");
         return Some(rg);
     }
     let (asset, extension) = rg_release_asset()?;
+    let Some((_asset, asset_sha, binary_sha)) = rg_pin_digests() else {
+        let reason = "no pinned sha256 row for this platform — refusing to fetch unverified \
+                      bytes"
+            .to_owned();
+        record_rg_fallback(reason.clone());
+        eprintln!("[G-798] rg pin: {reason}; falling back to the host probe");
+        return None;
+    };
     let url = format!(
         "https://github.com/BurntSushi/ripgrep/releases/download/{RG_PIN_VERSION}/{asset}.{extension}"
     );
     let _ = std::fs::create_dir_all(&dir);
     // python3: HTTPS + tar.gz with per-pid temp names (concurrent rig
-    // processes may race the cold cache; the final rename is atomic).
+    // processes may race the cold cache; the staged .part is
+    // pid-named and the final rename is atomic). G-827: the ASSET
+    // digest is verified inside the script right after the download;
+    // the extracted binary is left as `rg.part-<pid>` for the RUST
+    // side to digest-verify before the rename (never executed
+    // unverified).
     let script = r#"
-import os, shutil, sys, tarfile, tempfile, urllib.request
-url, dest = sys.argv[1], sys.argv[2]
+import hashlib, os, shutil, sys, tarfile, tempfile, urllib.request
+url, dest, want_asset = sys.argv[1], sys.argv[2], sys.argv[3]
 tmp = tempfile.mkdtemp(dir=dest)
 try:
     req = urllib.request.Request(url, headers={"User-Agent": "opencode-rust-test-harness"})
     with urllib.request.urlopen(req, timeout=60) as r, open(os.path.join(tmp, "rg.tgz"), "wb") as f:
         shutil.copyfileobj(r, f)
+    digest = hashlib.sha256(open(os.path.join(tmp, "rg.tgz"), "rb").read()).hexdigest()
+    if digest != want_asset:
+        sys.stderr.write("asset digest mismatch: expected %s, got %s\n" % (want_asset, digest))
+        sys.exit(3)
     with tarfile.open(os.path.join(tmp, "rg.tgz")) as tar:
         member = next(m for m in tar.getmembers() if m.name.endswith("/rg"))
         member.name = "rg"
@@ -1886,38 +2451,47 @@ try:
         tar.extract(member, tmp)
     staged = os.path.join(dest, "rg.part-{}".format(os.getpid()))
     os.replace(os.path.join(tmp, "rg"), staged)
-    os.replace(staged, os.path.join(dest, "rg"))
+    print(staged)
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 "#;
-    let fetched =
-        std::process::Command::new("python3").arg("-c").arg(script).arg(&url).arg(&dir).output();
-    match fetched {
-        Ok(status) if status.status.success() => {}
+    let fetched = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(&url)
+        .arg(&dir)
+        .arg(asset_sha)
+        .output();
+    let staged_part = match fetched {
+        Ok(status) if status.status.success() => {
+            String::from_utf8_lossy(&status.stdout).trim().to_owned()
+        }
         other => {
-            eprintln!(
-                "[G-798] rg pin: fetch unavailable ({url}) — falling back to the host probe; \
-                 stderr: {}",
+            let reason = format!(
+                "fetch unavailable ({url}); stderr: {}",
                 other
                     .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
                     .unwrap_or_default()
             );
+            eprintln!("[G-798] rg pin: {reason} — falling back to the host probe");
+            record_rg_fallback(reason);
             return None;
         }
+    };
+    // G-827: the extracted binary's digest is verified BEFORE the
+    // rename — never execute or stage unverified bytes.
+    let staged_path = PathBuf::from(&staged_part);
+    if let Err(message) = verify_pinned_digest(&staged_path, binary_sha) {
+        panic!(
+            "G-827: {message} (the downloaded asset {asset} passed its digest but the extracted \
+             binary did not; staged at {staged_part})"
+        );
     }
-    match rg_version(&rg) {
-        Some(version) if is_pin_version(&version) => {
-            eprintln!("[G-798] rg pin: staged {version} ({})", rg.display());
-            Some(rg)
-        }
-        version => {
-            eprintln!(
-                "[G-798] rg pin: fetched binary reports {version:?}, expected the pin — \
-                 falling back to the host probe"
-            );
-            None
-        }
-    }
+    let version = rg_version(&staged_path);
+    std::fs::rename(&staged_path, &rg).unwrap_or_else(|e| panic!("rename rg pin: {e}"));
+    record_rg_pin(&rg, binary_sha, version.as_deref());
+    eprintln!("[G-798] rg pin: staged and verified ({binary_sha}) — {version:?}");
+    Some(rg)
 }
 
 /// The version line of the pinned build — `ripgrep 15.1.0` (optionally
@@ -1929,41 +2503,404 @@ pub fn is_pin_version(version: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
+// ---------------------------------------------------------------------------
+// G-826/G-892 (rig2) — the rig's PINS CENSUS: what each end really
+// ran. Written by the pin functions and `ref_stage`, read by the
+// `rig` block of every export (export_grid_diff / export_survey) and
+// by the rig-sanity assertion at the end of `ref_stage` (every pair
+// test stages the ref, so EVERY pair test carries the assertion —
+// V17F's one-off pin assert in realchain_va17.rs is retired for it).
+// ---------------------------------------------------------------------------
+
+/// One end's resolved rg: the path its own resolution reports, the
+/// version that binary prints, and its sha256.
+#[derive(Clone, Default)]
+struct ResolvedRg {
+    path: Option<PathBuf>,
+    version: Option<String>,
+    sha256: Option<String>,
+}
+
+/// The models catalog pin: the staged file, its size, its sha256 and
+/// whether the rig booted both ends from the PIN or from a FALLBACK
+/// (the reason recorded).
+#[derive(Clone, Default)]
+struct CatalogPinState {
+    path: Option<PathBuf>,
+    bytes: Option<u64>,
+    sha256: Option<String>,
+    source: String,
+}
+
+/// The pins census (see the section comment).
+#[derive(Default)]
+struct RigPins {
+    rg_pin: ResolvedRg,
+    rg_source: Option<String>,
+    rg_port: Option<ResolvedRg>,
+    rg_ref: Option<ResolvedRg>,
+    catalog: CatalogPinState,
+}
+
+static RIG_PINS: std::sync::Mutex<RigPins> = std::sync::Mutex::new(RigPins {
+    rg_pin: ResolvedRg { path: None, version: None, sha256: None },
+    rg_source: None,
+    rg_port: None,
+    rg_ref: None,
+    catalog: CatalogPinState { path: None, bytes: None, sha256: None, source: String::new() },
+});
+
+fn pins_mut<R>(with: impl FnOnce(&mut RigPins) -> R) -> R {
+    let mut guard = RIG_PINS.lock().expect("rig pins state");
+    with(&mut guard)
+}
+
+/// A read-only snapshot of [`RigPins`] (cloned out under the guard —
+/// the JSON is built after the lock is released).
+struct RigPinsView {
+    rg_pin: ResolvedRg,
+    rg_source: Option<String>,
+    rg_port: Option<ResolvedRg>,
+    rg_ref: Option<ResolvedRg>,
+    catalog: CatalogPinState,
+}
+
+/// Clone the pins out under the guard (the JSON is built after the
+/// lock is released).
+fn pins_view() -> RigPinsView {
+    let guard = RIG_PINS.lock().expect("rig pins state");
+    RigPinsView {
+        rg_pin: guard.rg_pin.clone(),
+        rg_source: guard.rg_source.clone(),
+        rg_port: guard.rg_port.clone(),
+        rg_ref: guard.rg_ref.clone(),
+        catalog: guard.catalog.clone(),
+    }
+}
+
+fn record_rg_pin(path: &Path, sha256: &str, version: Option<&str>) {
+    pins_mut(|pins| {
+        pins.rg_pin = ResolvedRg {
+            path: Some(path.to_path_buf()),
+            version: version.map(str::to_owned),
+            sha256: Some(sha256.to_owned()),
+        };
+        pins.rg_source = Some("pin".to_owned());
+    });
+}
+
+fn record_rg_fallback(reason: String) {
+    pins_mut(|pins| {
+        pins.rg_source = Some(format!("fallback: {reason}"));
+    });
+}
+
+fn record_rg_resolution(port: ResolvedRg, reference: ResolvedRg) {
+    pins_mut(|pins| {
+        pins.rg_port = Some(port);
+        pins.rg_ref = Some(reference);
+    });
+}
+
+fn record_catalog_pin(path: &Path, bytes: usize, sha256: &str) {
+    pins_mut(|pins| {
+        pins.catalog = CatalogPinState {
+            path: Some(path.to_path_buf()),
+            bytes: Some(bytes as u64),
+            sha256: Some(sha256.to_owned()),
+            source: "pin".to_owned(),
+        };
+    });
+}
+
+fn record_catalog_fallback(reason: String) {
+    pins_mut(|pins| {
+        pins.catalog.source = format!("fallback: {reason}");
+    });
+}
+
+/// G-892 (d) — every knob the rig itself reads, with its value or
+/// `unset` (the export's `rig.knobs`): an export made under a
+/// non-default knob is now distinguishable from the gate's (the old
+/// reports carried nothing — a shell variable moved the rig between
+/// machines with no trace).
+#[must_use]
+pub fn rig_knobs() -> serde_json::Value {
+    let knob = |name: &str| match std::env::var(name) {
+        Ok(value) => serde_json::Value::String(value),
+        Err(_) => serde_json::Value::String("unset".to_owned()),
+    };
+    serde_json::json!({
+        "T9_LANE_SHARDS": knob("T9_LANE_SHARDS"),
+        "T9_PACE": knob("T9_PACE"),
+        "T9_REF_ROOT": knob("T9_REF_ROOT"),
+        "T9_BUN": knob("T9_BUN"),
+        "T9_MODELS_PIN_DIR": knob("T9_MODELS_PIN_DIR"),
+        "T9_PLUGIN_PAYLOAD_ROOT": knob("T9_PLUGIN_PAYLOAD_ROOT"),
+    })
+}
+
+fn resolved_rg_json(entry: &Option<ResolvedRg>) -> serde_json::Value {
+    match entry {
+        None => serde_json::Value::Null,
+        Some(rg) => serde_json::json!({
+            "path": rg.path.as_ref().map(|path| path.display().to_string()),
+            "version": rg.version,
+            "sha256": rg.sha256,
+        }),
+    }
+}
+
+/// G-826/G-892 (rig2) — the `rig` block every export carries: per end
+/// the resolved rg path, version and digest; the catalog's bytes,
+/// digest and source (pin or fallback, the reason); the lane-lock
+/// wait; every knob the rig reads with its value or `unset`. A pin
+/// fallback or an unexpected resolution is now VISIBLE in the export
+/// (the old reports carried none of it — a silent fallback was an
+/// experiment change no adjudication could see).
+#[must_use]
+pub fn rig_block() -> serde_json::Value {
+    let pins = pins_view();
+    let lock = lane_lock_state().map_or_else(
+        || serde_json::json!({}),
+        |(shards, shard, waited_ms)| {
+            serde_json::json!({ "shards": shards, "shard": shard, "waited_ms": waited_ms })
+        },
+    );
+    serde_json::json!({
+        "rg": {
+            "pin": resolved_rg_json(&Some(pins.rg_pin)),
+            "port": resolved_rg_json(&pins.rg_port),
+            "ref": resolved_rg_json(&pins.rg_ref),
+            "source": pins.rg_source,
+        },
+        "catalog": {
+            "path": pins.catalog.path.as_ref().map(|path| path.display().to_string()),
+            "bytes": pins.catalog.bytes,
+            "sha256": pins.catalog.sha256,
+            "source": pins.catalog.source,
+        },
+        "lane_lock": lock,
+        "knobs": rig_knobs(),
+    })
+}
+
+/// G-826 (rig2) — the pin-fallback OPT-OUT env. ESTABLISHED by this
+/// lane: `T9_PIN_FALLBACK_REASON` — its VALUE is the reason a pin
+/// fallback is accepted for this run (e.g. an offline CI leg). When
+/// set, a fallback does NOT red the pair tests; the `rig` block
+/// still records the fallback with BOTH the underlying reason and
+/// the declared one. When unset, a fallback fails the rig-sanity
+/// assertion in EVERY pair test (a silent experiment change is the
+/// alternative — the reason this entry exists).
+const PIN_FALLBACK_OPTOUT_ENV: &str = "T9_PIN_FALLBACK_REASON";
+
+/// G-826 (rig2) — the rig-sanity assertion: every pair test FAILS
+/// when a pin fell back (rg or catalog) unless the opt-out env names
+/// a reason. Rig sanity — the book's rule 2.2#11 class (the sandbox
+/// lane judges no product bug; the RIG's own preconditions ARE
+/// assertable). Digest mismatches never get here — they refuse
+/// inside the pin functions.
+fn assert_rig_pins() {
+    let view = pins_view();
+    let rg_source = view.rg_source.clone();
+    let catalog_source = view.catalog.source.clone();
+    let ref_resolved = view.rg_ref.as_ref().is_some_and(|rg| rg.path.is_some());
+    let port_resolved = view.rg_port.as_ref().is_some_and(|rg| rg.path.is_some());
+    let optout = std::env::var(PIN_FALLBACK_OPTOUT_ENV)
+        .ok()
+        .filter(|value| !value.is_empty());
+    if let Some(reason) = &optout {
+        eprintln!(
+            "[G-826] rig pins: fallback accepted — declared reason: {reason} (rg source: \
+             {rg_source:?}; catalog source: {catalog_source:?})"
+        );
+        return;
+    }
+    let mut failures = Vec::new();
+    match &rg_source {
+        Some(source) if source == "pin" => {
+            // A live pin must have STAGED for both ends — the ref end
+            // through its PATH resolution, the port end through the
+            // env override (the V17F one-off's "the staged rg is
+            // missing" case now rides the every-test assertion).
+            if !ref_resolved {
+                failures.push(
+                    "the ripgrep pin is live but the REF end resolved no rg (nothing staged?)"
+                        .into(),
+                );
+            }
+            if !port_resolved {
+                failures.push(
+                    "the ripgrep pin is live but the PORT end's mirror resolved no rg".into(),
+                );
+            }
+        }
+        Some(source) => failures.push(format!("the ripgrep pin is NOT live — {source}")),
+        None => {
+            failures.push("the ripgrep pin state was never warmed (ref_stage did not run?)".into());
+        }
+    }
+    if catalog_source.is_empty() {
+        failures.push("the models catalog pin state was never warmed".into());
+    } else if catalog_source != "pin" {
+        failures.push(format!("the models catalog pin is NOT live — {catalog_source}"));
+    }
+    assert!(
+        failures.is_empty(),
+        "G-826 rig sanity: the pins fell back — a paired run on two differently-vintaged \
+         binaries/catalogs is an experiment change, not a green run: {} (set \
+         {PIN_FALLBACK_OPTOUT_ENV}=<reason> to accept a fallback for this run; the rig block \
+         records the source)",
+        failures.join("; ")
+    );
+}
+
 /// G-799 — the ONE models-dev catalog both ends boot from: a cached
 /// copy of `https://models.opencode.ai/api.json` — BOTH ends' default
 /// source (the ref's `defaultSource`, models-dev.ts:279; the port's
 /// `DEFAULT_SOURCE`, provider_catalog/refresh.rs:25) — refreshed at
 /// most once a day (mtime window) at rig setup (`ref_stage` warms it
 /// outside the timed window; `Sandbox::env` re-reads the warm cache).
+///
+/// G-825 (rig2): the staged body is TRUSTED BY DIGEST, not by mtime
+/// alone — the old code staged any file whose mtime was under 24 h,
+/// so an empty, truncated or non-JSON body sent the two ends to
+/// their own embedded catalogs with no red and no trace in any
+/// export (the ref's `loadFromFile` swallows the parse failure and
+/// falls to the bundled snapshot, models-dev.ts:354-359/385-392; the
+/// port's product fallback warns, server_process_env.rs:113). Now:
+/// the body is VALIDATED at stage time (a JSON-object parse and a
+/// size floor — ESTABLISHED at 1024 bytes, the real catalog is
+/// ~6.9 MB), the sha256 is recorded in a sidecar
+/// (`api.json.sha256`), every USE re-checks the digest, and a
+/// MISMATCH FAILS THE RIG (naming the path and both digests) instead
+/// of falling back. The fetch's `.part-<pid>` temp file is cleaned
+/// in a `finally` (a failed fetch used to leave it behind).
+///
+/// G-829 (rig2) — THE EXCLUSION THIS PIN CAUSES (stated here because
+/// the pin is what holds it fixed): the pin sets BOTH the file
+/// switch (`OPENCODE_MODELS_PATH`) and the fetch-off switch
+/// (`OPENCODE_DISABLE_MODELS_FETCH=1`) on both ends — the ref reads
+/// them at `server-process.ts:107-111`, the port at
+/// `server_process_env.rs:70-80` — so the reference's PERIODIC
+/// catalog refresh (the five-minute TTL loop forked only when
+/// `fetch` is on, models-dev.ts:330/:431-434) NEVER RUNS in any
+/// paired state: no catalog request leaves either end after boot.
+/// What that loop would change — a catalog that changes UNDER a
+/// running TUI (the models list, the free tier, the provider
+/// metadata a session started with) — has NO paired state in the
+/// anchor corpus. The feasibility measurement for a paired leg (both
+/// ends pointed by the URL switch at a gateway serving a SECOND
+/// catalog snapshot after the first) and the leg's proposed states
+/// are in the rig2 lane report; the leg and the coverage-ledger row
+/// are the CONTROLLER's to add, not this lane's.
 /// Returns `None` when the fetch is unavailable (offline): then the
 /// harness passes NO switches (today's live-fetch behavior) — a
 /// fetch-off without a file would freeze both ends on their own
-/// differently-vintaged snapshots.
+/// differently-vintaged snapshots — and the pins state records the
+/// fallback so the rig-sanity assertion in every pair test fails
+/// unless the opt-out env names a reason (G-826).
 fn models_catalog_file() -> Option<PathBuf> {
     static CATALOG: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    CATALOG.get_or_init(stage_models_catalog).clone()
+    let staged = CATALOG.get_or_init(stage_models_catalog).clone();
+    // G-825: at USE, re-check the digest — a file swapped in after
+    // staging (or a stale cache the stage judged fresh before the
+    // sidecar existed) refuses with the path and both digests.
+    if let Some(file) = &staged {
+        let sidecar = file.with_extension("json.sha256");
+        if let Err(message) = verify_catalog_digest(file, &sidecar) {
+            panic!("G-825: {message} (delete the pin dir to re-fetch)");
+        }
+    }
+    staged
+}
+
+/// G-825 — the catalog's size floor (bytes): an empty or truncated
+/// body fails the stage-time validation. ESTABLISHED at 1024 — three
+/// orders below the real ~6.9 MB body, far above any legit JSON
+/// object header.
+const CATALOG_SIZE_FLOOR: u64 = 1024;
+
+/// G-825 — validate a staged catalog body: a JSON OBJECT (the
+/// catalog is `Record<string, SourceProvider>`) at or above the size
+/// floor. `Err` names the failure.
+fn validate_catalog_body(bytes: &[u8]) -> Result<(), String> {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) < CATALOG_SIZE_FLOOR {
+        return Err(format!(
+            "the staged body is {} bytes — under the {CATALOG_SIZE_FLOOR}-byte floor (empty or \
+             truncated body)"
+        , bytes.len()));
+    }
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(value) if value.is_object() => Ok(()),
+        Ok(_) => Err("the staged body is valid JSON but not an object (the catalog is \
+                      Record<string, SourceProvider>)"
+            .to_owned()),
+        Err(error) => Err(format!("the staged body is not valid JSON: {error}")),
+    }
+}
+
+/// G-825 — re-check the staged file's digest against the sidecar.
+/// `Err` names the path and both digests (the refusal message).
+fn verify_catalog_digest(file: &Path, sidecar: &Path) -> Result<(), String> {
+    let Some(actual) = sha256_file(file) else {
+        return Err(format!(
+            "the staged catalog {} is unreadable — its digest cannot be re-checked",
+            file.display()
+        ));
+    };
+    let expected = std::fs::read_to_string(sidecar)
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    match expected {
+        Some(expected) if expected == actual => Ok(()),
+        Some(expected) => Err(format!(
+            "the staged catalog {} does not match its sidecar digest — expected sha256 \
+             {expected}, got {actual}",
+            file.display()
+        )),
+        None => Err(format!(
+            "the staged catalog {} has no sidecar digest ({} missing or empty) — the body is \
+             unverifiable, refusing to trust it",
+            file.display(),
+            sidecar.display()
+        )),
+    }
 }
 
 fn stage_models_catalog() -> Option<PathBuf> {
     let dir = std::env::var_os("T9_MODELS_PIN_DIR")
         .map_or_else(|| Path::new("/tmp/opencode").join("t9w1-models-pin"), PathBuf::from);
     let file = dir.join("api.json");
-    let fresh = file
+    let sidecar = file.with_extension("json.sha256");
+    // G-825: fresh means the mtime window AND a sidecar the body still
+    // matches — an mtime-only check once trusted any file younger
+    // than a day, whatever its bytes.
+    let mtime_fresh = file
         .metadata()
         .and_then(|meta| meta.modified())
         .ok()
         .and_then(|mtime| mtime.elapsed().ok())
         .is_some_and(|age| age < Duration::from_hours(24));
-    if !fresh {
+    let digest_fresh = verify_catalog_digest(&file, &sidecar).is_ok();
+    if !(mtime_fresh && digest_fresh) {
         let _ = std::fs::create_dir_all(&dir);
+        // G-825: the .part-<pid> temp file is cleaned in a finally —
+        // a failed fetch used to leave it behind in the pin dir.
         let script = r#"
 import os, shutil, sys, urllib.request
 url, dest = sys.argv[1], sys.argv[2]
 tmp = os.path.join(os.path.dirname(dest), "api.json.part-{}".format(os.getpid()))
-req = urllib.request.Request(url, headers={"User-Agent": "opencode-rust-test-harness"})
-with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
-    shutil.copyfileobj(r, f)
-os.replace(tmp, dest)
+try:
+    req = urllib.request.Request(url, headers={"User-Agent": "opencode-rust-test-harness"})
+    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+        shutil.copyfileobj(r, f)
+    os.replace(tmp, dest)
+finally:
+    if os.path.exists(tmp):
+        os.remove(tmp)
 "#;
         let fetched = std::process::Command::new("python3")
             .arg("-c")
@@ -1974,24 +2911,41 @@ os.replace(tmp, dest)
         match fetched {
             Ok(status) if status.status.success() => {}
             other => {
-                eprintln!(
-                    "[G-799] catalog pin: fetch unavailable — passing no switches (today's \
-                     live-fetch behavior); stderr: {}",
+                let reason = format!(
+                    "fetch unavailable; stderr: {}",
                     other
                         .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
                         .unwrap_or_default()
                 );
+                eprintln!(
+                    "[G-799] catalog pin: {reason} — passing no switches (today's live-fetch \
+                     behavior)"
+                );
+                record_catalog_fallback(reason);
                 return None;
             }
         }
     }
-    if file.is_file() {
-        let size = file.metadata().map(|meta| meta.len()).unwrap_or_default();
-        eprintln!("[G-799] catalog pin: {size} bytes ({})", file.display());
-        Some(file)
-    } else {
-        None
+    // G-825: stage-time validation — the JSON-object parse and the
+    // size floor. A bad body FAILS the rig (never a silent
+    // fallback: the two ends would boot on different embedded
+    // catalogs with no red and no trace in any export).
+    let bytes = std::fs::read(&file)
+        .unwrap_or_else(|e| panic!("G-825: read the staged catalog {}: {e}", file.display()));
+    if let Err(reason) = validate_catalog_body(&bytes) {
+        panic!(
+            "G-825: the staged catalog pin {} failed validation — {reason} (sha256 {})",
+            file.display(),
+            sha256_hex(&bytes)
+        );
     }
+    let digest = sha256_hex(&bytes);
+    std::fs::write(&sidecar, format!("{digest}\n"))
+        .unwrap_or_else(|e| panic!("G-825: write the sidecar {}: {e}", sidecar.display()));
+    let size = bytes.len();
+    eprintln!("[G-799] catalog pin: {size} bytes, sha256 {digest} ({})", file.display());
+    record_catalog_pin(&file, size, &digest);
+    Some(file)
 }
 
 /// Verify the ref tree + runtime contract, then stage the runtime copy
@@ -2071,26 +3025,44 @@ pub fn ref_stage(sandbox: &Sandbox) -> RefStage {
             );
         }
     }
-    // G-798 — the run's log says which build ran on each end: the ref
-    // end through the staged bin dir, the port end through
-    // OPENCODE_RG_PATH (the same pinned file when the fetch
-    // succeeded; the port resolves its own when it did not).
-    let ref_rg_version = rg_version(&staged_rg);
-    match &pinned {
-        Some(pin) => eprintln!(
-            "[G-798] ref end rg: {} ({}) ; port end rg: {} (OPENCODE_RG_PATH={})",
-            ref_rg_version.as_deref().unwrap_or("<no version>"),
-            staged_rg.display(),
-            rg_version(pin).as_deref().unwrap_or("<no version>"),
-            pin.display()
-        ),
-        None => eprintln!(
-            "[G-798] ref end rg: {} ({}) ; port end rg: resolves its own (the pin fetch was \
-             unavailable)",
-            ref_rg_version.as_deref().unwrap_or("<no version>"),
-            staged_rg.display()
-        ),
-    }
+    // G-798 — the run's log names the rg each END's own resolution
+    // reports, with the digest (G-828: the line used to print the
+    // pin FILE's version on both sides — a shadow `rg` earlier on the
+    // ref end's PATH (the shim dir precedes the staged bin dir) or a
+    // tampered pin file could run a different build while the line
+    // still read 15.1.0). The REF end: the reference's own `which`
+    // under the ref env (`findExecutable` = `which("rg", undefined,
+    // global.bin)`, binary.ts:38 — PATH entries first, then the ref's
+    // global bin; the harness's ref PATH = [shims, bin_dir, host
+    // PATH]). The PORT end: the port's resolution order mirrored
+    // (ripgrep_runner.rs — `OPENCODE_RG_PATH` env override FIRST,
+    // then the bundled `<exe_dir>/rg`, then PATH) — the harness sets
+    // the override to the pin whenever the pin is live.
+    let ref_resolution = ref_rg_resolution(sandbox, &bin_dir);
+    let port_resolution = port_rg_resolution(pinned.as_deref());
+    record_rg_resolution(port_resolution.clone(), ref_resolution.clone());
+    let resolution_line = |end: &str, entry: &ResolvedRg| {
+        format!(
+            "{end} end rg: {} ({}) sha256 {}",
+            entry.path.as_ref().map_or_else(
+                || "<unresolved — the end would download>".to_owned(),
+                |path| path.display().to_string()
+            ),
+            entry.version.as_deref().unwrap_or("<no version>"),
+            entry.sha256.as_deref().unwrap_or("<no digest>")
+        )
+    };
+    eprintln!(
+        "[G-798] {} ; {} (pin source: {})",
+        resolution_line("ref", &ref_resolution),
+        resolution_line("port", &port_resolution),
+        pins_view().rg_source.as_deref().unwrap_or("<not warmed>")
+    );
+    // G-826 (rig2): the every-pair-test rig-sanity assertion — the
+    // pins must be LIVE (a fallback is an experiment change; the
+    // opt-out env may name a reason). This replaces V17F's one-off
+    // staged-rg assertion (realchain_va17.rs).
+    assert_rig_pins();
 
     let project = sandbox.root.join("project");
     std::fs::create_dir_all(&project).expect("ref project dir");
@@ -2112,14 +3084,17 @@ fn set_exec_bit(path: &Path) {
 }
 
 impl Sandbox {
-    /// The unique port the ref managed daemon binds — G-461: pinned
-    /// per-sandbox (hash of the sandbox root into 50000-60000, a band
-    /// disjoint from BOTH the rust sandbox's `service_port` range
-    /// 20000-40000 and the legacy ref band 40000-50000), with a
-    /// bind-probe fallback that walks past any incumbent listener
-    /// BEFORE the first boot (a stray user-run `ref serve --service`
-    /// DETACH child on the old shared/fixed port once EADDRINUSE'd
-    /// every leg). Cached: once written, the sandbox reuses its port.
+    /// The unique port the ref managed daemon binds — G-461 + G-845:
+    /// pinned per-sandbox (hash of the sandbox root into the REF
+    /// BAND — derived from the kernel's live ephemeral range and kept
+    /// STRICTLY BELOW its low end, disjoint from the rust sandbox's
+    /// band), with a bind-probe fallback that walks past any incumbent
+    /// listener BEFORE the first boot (a stray user-run `ref serve
+    /// --service` DETACH child on the old shared/fixed port once
+    /// EADDRINUSE'd every leg). Cached: once written, the sandbox
+    /// reuses its port. G-845: an incumbent on a walked-past candidate
+    /// is logged with its owner (the old probe silently stepped over
+    /// it), and an exhausted band panics with the owner report.
     #[must_use]
     pub fn ref_service_port(&self) -> u16 {
         // Reuse the staged pin when write_ref_config already ran (the
@@ -2135,25 +3110,55 @@ impl Sandbox {
         // (unique per test/tag), not the PID (all sandboxes in one
         // test process share it).
         use std::hash::{Hash, Hasher};
+        let (band_low, band_high) = ref_service_band();
+        let width = band_high - band_low;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.root.hash(&mut hasher);
-        let mut port = 50_000 + (hasher.finish() % 10_000) as u16;
+        let mut port = band_low + (hasher.finish() % width) as u32;
         // Incumbent probe: never hand out a port something already
         // listens on (a user's manually-source-run ref service, or a
         // neighbor sandbox's daemon). Walk forward until bind works.
         for _ in 0..2_000 {
             if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
                 std::fs::write(&pin, port.to_string()).expect("pin ref service port");
-                return port;
+                return port as u16;
             }
-            port = 50_000 + ((u32::from(port) + 1 - 50_000) % 10_000) as u16;
+            // G-845: the walked-past incumbent is NAMED in the log —
+            // the probe's step was silent before, and the EADDRINUSE
+            // failure it deferred only ever named the port.
+            eprintln!(
+                "[G-845] ref service port walk: {} is held ({}), stepping to the next candidate",
+                port,
+                port_owner_report(port as u16)
+            );
+            port = band_low + ((port + 1 - band_low) % width);
         }
-        panic!("no free ref service port in 50000-60000 for {}", self.root.display());
+        panic!(
+            "no free ref service port in {band_low}-{band_high} for {} (last candidate's owner: {})",
+            self.root.display(),
+            port_owner_report(port as u16)
+        );
     }
 
     /// Ref-shaped env: the rust env plus the staged `bin` first on PATH
     /// (so any `opencode` fallback resolves to the staged runtime) and
     /// `NODE_ENV=production` (keeps bun out of jsx-dev lookups).
+    ///
+    /// G-896 (rig2): `CI=1` — VERIFIED against the pinned Bun 1.4.2
+    /// (the runner binary's own bytes, sha256 a83d2637…): it is the
+    /// condition that disables Bun's TTY install-progress label
+    /// (`  🔍 Resolving [n/m]` — the label a `bun install`-family child
+    /// of the reference TUI writes onto its PTY at the capture
+    /// instant; CI run 46536095672's `v21-shapes / booted` ref line
+    /// 36). `TERM=dumb` is NOT sufficient (the `Saving lockfile…`
+    /// line survives it) and `CI` changes no install semantics
+    /// (verified: `bun install` with `CI=true` exits 0 and installs).
+    /// The reference's own shipped code never reads `process.env.CI`
+    /// (the one read is the http-recorder replay tool, outside the
+    /// TUI/server path) — the key only reaches Bun's own progress
+    /// renderer. The PORT side deliberately does NOT get it: the port
+    /// reads `CI` (the noninteractive permission-prompt gate,
+    /// oc-cli/src/run/noninteractive.rs:397).
     #[must_use]
     pub fn env_ref(&self, stage: &RefStage) -> Vec<(String, String)> {
         let mut env = self.env();
@@ -2167,20 +3172,22 @@ impl Sandbox {
             env.push(("PATH".into(), new_path));
         }
         env.push(("NODE_ENV".into(), "production".into()));
+        env.push(("CI".into(), "1".into()));
         env
     }
 
     /// A prepared ref child command (TUI, `service stop`, …): scrubbed
-    /// env, cwd = the ref project (bunfig/preload apply).
+    /// env, cwd = the ref project (bunfig/preload apply). G-892: the
+    /// scrub is the ALLOW-LIST ([`host_env_allowed`]) — the same
+    /// census the port-side builder uses.
     #[must_use]
     pub fn command_ref(&self, stage: &RefStage, program: &Path) -> Command {
         let mut cmd = Command::new(program);
         cmd.env_clear();
         for (key, value) in std::env::vars() {
-            if key.starts_with("OPENCODE") || key == "HOME" || key.starts_with("XDG_") {
-                continue;
+            if host_env_allowed(&key) {
+                cmd.env(key, value);
             }
-            cmd.env(key, value);
         }
         for (key, value) in self.env_ref(stage) {
             cmd.env(key, value);
@@ -2489,7 +3496,13 @@ fn plugin_payload_stamp(source: &Path) -> Option<PathBuf> {
 
 /// Copy one install tree into the sandbox read-only (files 0444, dirs
 /// 0555 — the payload is never mutated by either engine's resolve
-/// path, and a stray write must fail loudly).
+/// path, and a stray write must fail loudly). G-869 (rig2): the
+/// DIRECTORY mode now MATCHES this doc — the code set 0o755 for every
+/// directory while the doc promised 0555, so the "a stray write must
+/// fail loudly" tripwire did not exist (as root neither mode stops a
+/// write — the tripwire is inert under this lane's root-run gates
+/// and CI's root runners; the doc/code agreement is still the
+/// contract, and `remove_tree` already clears the read-only bits).
 fn copy_tree_readonly(source: &Path, target: &Path, writable: bool) {
     use std::os::unix::fs::PermissionsExt;
     if source.is_file() {
@@ -2502,7 +3515,7 @@ fn copy_tree_readonly(source: &Path, target: &Path, writable: bool) {
     }
     std::fs::create_dir_all(target).unwrap_or_else(|e| panic!("mkdir {}: {e}", target.display()));
     let mut perms = std::fs::metadata(target).expect("staged dir").permissions();
-    perms.set_mode(0o755);
+    perms.set_mode(if writable { 0o755 } else { 0o555 });
     std::fs::set_permissions(target, perms).expect("chmod staged dir");
     for entry in std::fs::read_dir(source).expect("read plugin payload dir").flatten() {
         copy_tree_readonly(&entry.path(), &target.join(entry.file_name()), writable);
@@ -3665,6 +4678,11 @@ pub fn export_grid_diff(scenario: &str, state: &str, ref_grid: &str, rust_grid: 
         "divergences": divergences,
         "normalizations_applied": normalization_names(),
         "quiescence": quiescence_names(),
+        // G-826/G-892 (rig2): the rig block — what each end really ran
+        // (the pins, the per-end rg resolutions, the lane-lock wait)
+        // and every knob the rig reads. The block is the ONLY field
+        // this lane adds to the export.
+        "rig": rig_block(),
     });
     write_diff_report(scenario, state, &report, None);
     if !divergences.is_empty() {
@@ -3713,6 +4731,8 @@ pub fn export_survey(
         "divergences": divergences,
         "normalizations_applied": normalization_names(),
         "quiescence": quiescence_names(),
+        // G-826/G-892 (rig2): the rig block — see export_grid_diff.
+        "rig": rig_block(),
     });
     write_diff_report(scenario, state, &report, screen);
     divergences.len()
@@ -3742,6 +4762,20 @@ fn write_diff_report(
     );
     let _ = writeln!(text, "normalizations_applied: {}", report["normalizations_applied"]);
     let _ = writeln!(text, "quiescence: {}", report["quiescence"]);
+    // G-826 (rig2): the rig block's human-readable twin — the pins'
+    // sources and the per-end rg resolutions (the JSON block carries
+    // the full detail).
+    let _ = writeln!(
+        text,
+        "rig: rg source {} ; ref rg {} ; port rg {} ; catalog {} ; lane_lock {}",
+        report["rig"]["rg"]["source"]
+            .as_str()
+            .unwrap_or("?"),
+        report["rig"]["rg"]["ref"]["path"].as_str().unwrap_or("?"),
+        report["rig"]["rg"]["port"]["path"].as_str().unwrap_or("?"),
+        report["rig"]["catalog"]["source"].as_str().unwrap_or("?"),
+        serde_json::to_string(&report["rig"]["lane_lock"]).unwrap_or_else(|_| "?".into()),
+    );
     let divergences = report["divergences"].as_array().cloned().unwrap_or_default();
     if divergences.is_empty() {
         let _ = writeln!(text, "divergences: EXACT (none)");
@@ -4387,7 +5421,12 @@ mod rig1_unit_tests {
         let _ = std::fs::remove_dir_all(&pin_dir);
         std::fs::create_dir_all(&pin_dir).expect("catalog pin dir");
         let catalog = pin_dir.join("api.json");
-        std::fs::write(&catalog, "{\"fixture\": true}\n").expect("fixture catalog");
+        // G-825 (rig2): the fixture body must pass the stage-time
+        // validation (a JSON object at/above the size floor) — the
+        // old 16-byte `{"fixture": true}` body would now (correctly)
+        // fail it. The assertions below are unchanged.
+        std::fs::write(&catalog, format!("{{\"fixture\": true, \"pad\": \"{}\"}}", "x".repeat(1100)))
+            .expect("fixture catalog");
         let saved_pin = std::env::var_os("T9_MODELS_PIN_DIR");
         std::env::set_var("T9_MODELS_PIN_DIR", &pin_dir);
         // A canary OPENCODE* key in the TEST process env: the scrub
@@ -4401,8 +5440,7 @@ mod rig1_unit_tests {
             project: rust.root.join("project"),
         };
         let port_cmd = rust.command(Path::new("/bin/true"));
-        let ref_cmd = rust.command_ref(&stage, Path::new("/bin/true"));
-        for (label, cmd) in [("port", port_cmd), ("ref", ref_cmd)] {
+        let ref_cmd = rust.command_ref(&stage, Path::new("/bin/true"));        for (label, cmd) in [("port", port_cmd), ("ref", ref_cmd)] {
             let env: Vec<(String, String)> = cmd
                 .get_envs()
                 .filter_map(|(key, value)| {
@@ -4447,5 +5485,680 @@ mod rig1_unit_tests {
             None => std::env::remove_var("T9_MODELS_PIN_DIR"),
         }
         let _ = std::fs::remove_dir_all(&pin_dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rig2 (G-824..G-829, G-845, G-869, G-891, G-892, G-896) — the lane's
+// PROVE-FIRST unit legs, in the same shape as the g599/rig1 modules
+// above: they live HERE (the harness file is the lane's write scope)
+// and stay pure. The legs that assert the FIXED behavior through
+// functions that already existed (the g825/g845/g869/g892 set) were
+// RED on the unfixed tree (quoted in the lane report from the
+// pre-fix run); the legs for the NEW functions (pick_shard,
+// verify_pinned_digest, rig_block, assert_rig_pins,
+// ref_rg_resolution) are the fixed-behavior pins — their unfixed-tree
+// reds are the lane's RUN-level prove legs (the lockmodel
+// reconstruction, the planted-cache and corrupted-catalog refusals).
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod rig2_unit_tests {
+    use super::*;
+
+    /// Remove a sandbox/fixture root even when a leg below asserts.
+    struct Sweep(PathBuf);
+    impl Drop for Sweep {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Save/restore an env knob around a leg.
+    struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+    impl EnvGuard {
+        fn arm(name: &'static str, value: Option<&str>) -> Self {
+            let saved = std::env::var_os(name);
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+            Self(name, saved)
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.1.take() {
+                Some(value) => std::env::set_var(self.0, value),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    // -- G-824: the lane lock's shard choice --------------------------------
+
+    /// The fallback order, pure: the FIRST FREE shard in 0..N-1; the
+    /// pid-keyed shard when every shard is held.
+    #[test]
+    fn g824_pick_shard_first_free_then_pid_keyed() {
+        assert_eq!(pick_shard(4, &[false, true, true, true], 123), 0);
+        assert_eq!(pick_shard(4, &[true, false, true, true], 123), 1);
+        assert_eq!(pick_shard(4, &[true, true, false, true], 123), 2);
+        assert_eq!(pick_shard(4, &[true, true, true, false], 123), 3);
+        // All busy: the pid-keyed shard (oversubscription serializes).
+        assert_eq!(pick_shard(4, &[true, true, true, true], 123), 123 % 4);
+        assert_eq!(pick_shard(4, &[true, true, true, true], 122), 122 % 4);
+    }
+
+    /// Against a temp dir: with shards 1 and 3 held by the test's own
+    /// fds, a lock acquisition takes shard 2 (the first free), wait 0.
+    #[test]
+    fn g824_acquire_lane_lock_takes_the_first_free_shard() {
+        let dir = Path::new("/tmp/opencode").join(format!("t9-rig2-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("lock dir");
+        let _sweep = Sweep(dir.clone());
+        let mut held: Vec<File> = Vec::new();
+        for shard in [1u32, 3] {
+            let file = File::create(dir.join(format!("t9w1-realchain.shard{shard}.lock")))
+                .expect("shard lock file");
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            assert_eq!(rc, 0, "the test must hold shard {shard}");
+            held.push(file);
+        }
+        let (_guard, shard, waited_ms) =
+            acquire_lane_lock(&dir, 4, std::process::id() + 1_000);
+        assert_eq!(shard, 2, "the first FREE shard is 2 (shards 1 and 3 are held, 0 is free)");
+        assert_eq!(waited_ms, 0, "a free shard is taken without waiting");
+        drop(held);
+    }
+
+    /// All N busy: the acquisition BLOCKS on the pid-keyed shard (a
+    /// scoped-thread leg — the blocking flock cannot be taken in-process
+    /// on the test thread), then unblocks when the test releases and
+    /// records a nonzero wait.
+    #[test]
+    fn g824_acquire_lane_lock_blocks_on_the_pid_shard_when_all_busy() {
+        let dir = Path::new("/tmp/opencode").join(format!("t9-rig2-lockb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("lock dir");
+        let _sweep = Sweep(dir.clone());
+        let held: Vec<File> = (0..4u32)
+            .map(|shard| {
+                let file = File::create(dir.join(format!("t9w1-realchain.shard{shard}.lock")))
+                    .expect("shard lock file");
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                assert_eq!(rc, 0, "the test must hold shard {shard}");
+                file
+            })
+            .collect();
+        let dir_thread = dir.clone();
+        let pid = std::process::id();
+        let outcome = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || acquire_lane_lock(&dir_thread, 4, pid));
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                !worker.is_finished(),
+                "all shards busy — the acquisition must BLOCK on the pid-keyed shard"
+            );
+            drop(held);
+            worker.join().expect("the acquisition leg panicked")
+        });
+        let (_file, shard, waited_ms) = outcome;
+        assert_eq!(shard, pid % 4, "the oversubscribed pick is the pid-keyed shard");
+        assert!(
+            waited_ms > 0,
+            "the blocking wait is recorded ({waited_ms} ms — the rig block's lane_lock.waited_ms)"
+        );
+    }
+
+    // -- G-825: the staged catalog is trusted by digest ---------------------
+
+    /// A hand-staged pin fixture: a body plus its matching sidecar, both
+    /// fresh (the mtime is now) — hermetic (no fetch: the stage judges
+    /// the pin fresh), so the legs below pin the validation and the
+    /// use-time re-check without the network.
+    fn g825_fixture(tag: &str, body: &[u8]) -> (PathBuf, Sweep) {
+        let pin_dir = Path::new("/tmp/opencode").join(format!("t9-rig2-g825{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pin_dir);
+        std::fs::create_dir_all(&pin_dir).expect("pin dir");
+        let file = pin_dir.join("api.json");
+        std::fs::write(&file, body).expect("fixture body");
+        std::fs::write(file.with_extension("json.sha256"), format!("{}\n", sha256_hex(body)))
+            .expect("fixture sidecar");
+        (pin_dir.clone(), Sweep(pin_dir))
+    }
+
+    /// A NON-JSON body at/above the size floor (with a MATCHING sidecar,
+    /// mtime fresh — hermetic) fails the stage: the two ends would
+    /// otherwise boot on different embedded catalogs with no red and no
+    /// trace in any export. RED on the unfixed tree (the stage trusted
+    /// mtime alone — the trailing panic carries the G-825 tag).
+    #[test]
+    #[should_panic(expected = "G-825")]
+    fn g825_non_json_body_fails_the_stage() {
+        let _proxy = EnvGuard::arm("https_proxy", Some("http://127.0.0.1:1"));
+        let (pin_dir, _sweep) = g825_fixture("a", format!("not json at all {}", "n".repeat(1100)).as_bytes());
+        let _knob = EnvGuard::arm("T9_MODELS_PIN_DIR", Some(pin_dir.to_str().unwrap()));
+        let staged = stage_models_catalog();
+        panic!("G-825: the non-JSON body must fail the stage — got {staged:?}");
+    }
+
+    /// An EMPTY body fails the stage the same way.
+    #[test]
+    #[should_panic(expected = "G-825")]
+    fn g825_empty_body_fails_the_stage() {
+        let _proxy = EnvGuard::arm("https_proxy", Some("http://127.0.0.1:1"));
+        let (pin_dir, _sweep) = g825_fixture("b", b"");
+        let _knob = EnvGuard::arm("T9_MODELS_PIN_DIR", Some(pin_dir.to_str().unwrap()));
+        let staged = stage_models_catalog();
+        panic!("G-825: the empty body must fail the stage — got {staged:?}");
+    }
+
+    /// A tampered file after staging fails AT USE (the per-call digest
+    /// re-check): the rig refuses naming the path and both digests.
+    /// RED on the unfixed tree: the use path re-checked nothing (the
+    /// trailing panic carries the G-825 tag).
+    #[test]
+    #[should_panic(expected = "G-825")]
+    fn g825_digest_mismatch_fails_at_use() {
+        let _proxy = EnvGuard::arm("https_proxy", Some("http://127.0.0.1:1"));
+        let (pin_dir, _sweep) = g825_fixture(
+            "c",
+            format!("{{\"providers\": {{\"a\": {{}}}}, \"pad\": \"{}\"}}", "y".repeat(1100))
+                .as_bytes(),
+        );
+        let catalog = pin_dir.join("api.json");
+        let _knob = EnvGuard::arm("T9_MODELS_PIN_DIR", Some(pin_dir.to_str().unwrap()));
+        assert!(
+            models_catalog_file().is_some(),
+            "the good body (sidecar matching, mtime fresh) stages and is used — no fetch"
+        );
+        std::fs::write(&catalog, format!("{{\"tampered\": \"{}\"}}", "z".repeat(1100)))
+            .expect("tamper the staged body");
+        let _ = models_catalog_file();
+        panic!("G-825: the tampered body must fail at use — the digest re-check was not reached");
+    }
+
+    /// The good path: a valid body with a matching sidecar stages, and
+    /// the sidecar the stage writes equals the body's digest.
+    #[test]
+    fn g825_good_body_stages_with_its_sidecar() {
+        let _proxy = EnvGuard::arm("https_proxy", Some("http://127.0.0.1:1"));
+        let body = format!("{{\"providers\": {{\"a\": {{}}}}, \"pad\": \"{}\"}}", "g".repeat(1100));
+        let (pin_dir, _sweep) = g825_fixture("d", body.as_bytes());
+        let _knob = EnvGuard::arm("T9_MODELS_PIN_DIR", Some(pin_dir.to_str().unwrap()));
+        let staged = stage_models_catalog();
+        assert_eq!(staged.as_deref(), Some(pin_dir.join("api.json").as_path()));
+        let sidecar = std::fs::read_to_string(pin_dir.join("api.json.sha256")).expect("sidecar");
+        assert_eq!(sidecar.trim(), sha256_hex(body.as_bytes()));
+        // And the use path re-checks clean.
+        assert!(models_catalog_file().is_some());
+    }
+
+    /// The stage-time validators, pure: a JSON object at/above the
+    /// floor passes; a non-object, a small body and non-JSON fail with
+    /// a reason.
+    #[test]
+    fn g825_validate_catalog_body_shapes() {
+        assert!(validate_catalog_body(br#"{"a": 1, "pad": "0000000000"}"#.repeat(100).as_slice()).is_ok());
+        assert!(validate_catalog_body(b"{}").is_err(), "under the size floor");
+        assert!(
+            validate_catalog_body(format!("\"{}\"", "s".repeat(1100)).as_bytes()).is_err(),
+            "valid JSON but not an object"
+        );
+        assert!(
+            validate_catalog_body(format!("not json {}", "n".repeat(1100)).as_bytes()).is_err(),
+            "not valid JSON"
+        );
+    }
+
+    // -- G-827: the rg pin is digest-pinned ---------------------------------
+
+    /// A wrong cache file is REFUSED with the expected and the actual
+    /// digest (the unfixed tree executed it for `--version` and
+    /// believed whatever it printed).
+    #[test]
+    fn g827_verify_pinned_digest_refuses_a_wrong_file() {
+        let dir = Path::new("/tmp/opencode").join(format!("t9-rig2-g827-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("pin dir");
+        let _sweep = Sweep(dir.clone());
+        let planted = dir.join("rg");
+        std::fs::write(&planted, "#!/bin/sh\necho 'ripgrep 15.1.0 (planted)'\n").expect("plant");
+        let expected = "ebeaf56f8a25e102e9419933423738b3a2a613a444fd749d695e15eba53f71f2";
+        let message = verify_pinned_digest(&planted, expected)
+            .expect_err("a planted file must be refused before any execution");
+        assert!(
+            message.contains("expected sha256 ebeaf56f"),
+            "the refusal names the expected digest: {message}"
+        );
+        assert!(
+            message.contains("got "),
+            "the refusal names the actual digest: {message}"
+        );
+        // The good bytes pass.
+        let genuine = dir.join("rg-good");
+        std::fs::write(&genuine, "x".repeat(64)).expect("body");
+        assert!(verify_pinned_digest(&genuine, &sha256_hex(b"x".repeat(64).as_slice())).is_ok());
+    }
+
+    /// The digest table carries a row for every platform the asset
+    /// mapping names (the fetch refuses unverified bytes otherwise).
+    #[test]
+    fn g827_digest_table_covers_this_platform() {
+        let (asset, _extension) =
+            rg_release_asset().expect("this platform must have an asset row");
+        assert!(
+            RG_PIN_SHA256.iter().any(|(name, _, _)| *name == asset),
+            "the asset {asset} must carry its digest row"
+        );
+        assert!(rg_pin_digests().is_some(), "this platform resolves a digest row");
+    }
+
+    // -- G-826/G-892: the rig block + the sanity assertion ------------------
+
+    /// The `rig` block's shape (the export's one new field): the rg
+    /// pin/port/ref entries with path+version+sha256, the source, the
+    /// catalog's bytes+digest+source, the lane-lock wait, and every
+    /// knob with its value or `unset`.
+    #[test]
+    fn g826_rig_block_shape() {
+        record_rg_pin(
+            Path::new("/pin/rg"),
+            "ebeaf56f8a25e102e9419933423738b3a2a613a444fd749d695e15eba53f71f2",
+            Some("ripgrep 15.1.0"),
+        );
+        record_rg_resolution(
+            ResolvedRg {
+                path: Some(PathBuf::from("/port/rg")),
+                version: Some("ripgrep 15.1.0".into()),
+                sha256: Some("d".repeat(64)),
+            },
+            ResolvedRg {
+                path: Some(PathBuf::from("/ref/rg")),
+                version: Some("ripgrep 15.1.0".into()),
+                sha256: Some("e".repeat(64)),
+            },
+        );
+        record_catalog_pin(Path::new("/pin/api.json"), 6_900_761, "f".repeat(64).as_str());
+        record_lane_lock(4, 2, 137);
+        let block = rig_block();
+        assert_eq!(block["rg"]["source"], "pin");
+        assert_eq!(block["rg"]["pin"]["path"], "/pin/rg");
+        assert_eq!(block["rg"]["pin"]["sha256"], "ebeaf56f8a25e102e9419933423738b3a2a613a444fd749d695e15eba53f71f2");
+        assert_eq!(block["rg"]["port"]["path"], "/port/rg");
+        assert_eq!(block["rg"]["ref"]["path"], "/ref/rg");
+        assert_eq!(block["catalog"]["bytes"], 6_900_761);
+        assert_eq!(block["catalog"]["source"], "pin");
+        assert_eq!(block["lane_lock"]["shards"], 4);
+        assert_eq!(block["lane_lock"]["shard"], 2);
+        assert_eq!(block["lane_lock"]["waited_ms"], 137);
+        for knob in [
+            "T9_LANE_SHARDS",
+            "T9_PACE",
+            "T9_REF_ROOT",
+            "T9_BUN",
+            "T9_MODELS_PIN_DIR",
+            "T9_PLUGIN_PAYLOAD_ROOT",
+        ] {
+            assert!(
+                block["knobs"][knob].is_string(),
+                "the knob {knob} carries its value or `unset`"
+            );
+        }
+    }
+
+    /// A pin fallback FAILS the rig-sanity assertion (the every-pair-test
+    /// red) unless the opt-out env names a reason — then it is accepted
+    /// and the block still records the source.
+    #[test]
+    fn g826_sanity_fails_when_a_pin_fell_back() {
+        // A clean pin state passes.
+        record_rg_pin(Path::new("/pin/rg"), "a".repeat(64).as_str(), Some("ripgrep 15.1.0"));
+        record_catalog_pin(Path::new("/pin/api.json"), 1024, "b".repeat(64).as_str());
+        record_rg_resolution(
+            ResolvedRg { path: Some(PathBuf::from("/p")), version: None, sha256: None },
+            ResolvedRg { path: Some(PathBuf::from("/r")), version: None, sha256: None },
+        );
+        assert_rig_pins();
+        // A fallback (no opt-out): the assertion fires.
+        record_rg_fallback("fetch unavailable".into());
+        let caught = std::panic::catch_unwind(assert_rig_pins);
+        assert!(
+            caught.is_err(),
+            "a pin fallback must fail the rig-sanity assertion (the every-pair-test red)"
+        );
+        // The opt-out env names a reason: accepted.
+        let _knob = EnvGuard::arm("T9_PIN_FALLBACK_REASON", Some("offline CI leg"));
+        assert_rig_pins();
+    }
+
+    /// G-892 (d): two knob settings differ in the block's `knobs` — an
+    /// export made under a non-default knob is distinguishable from the
+    /// gate's (the old reports carried nothing).
+    #[test]
+    fn g892_knobs_distinguish_two_exports() {
+        let _knob = EnvGuard::arm("T9_PACE", Some("instant"));
+        let first = rig_knobs();
+        drop(_knob);
+        let _knob = EnvGuard::arm("T9_PACE", Some("slow"));
+        let second = rig_knobs();
+        drop(_knob);
+        assert_eq!(first["T9_PACE"], "instant");
+        assert_eq!(second["T9_PACE"], "slow");
+        assert_ne!(first["T9_PACE"], second["T9_PACE"]);
+        // An unset knob reads `unset`.
+        let _knob = EnvGuard::arm("T9_PACE", None);
+        assert_eq!(rig_knobs()["T9_PACE"], "unset");
+    }
+
+    /// G-892 (c): a planted `COLORTERM` reaches NEITHER end (the
+    /// terminal-detection family is pinned to unset). RED on the
+    /// unfixed tree: the deny-list passed everything but
+    /// OPENCODE*/HOME/XDG_*, so a shell variable reached both engines.
+    #[test]
+    fn g892_planted_colorterm_reaches_no_end() {
+        let body = format!("{{\"providers\": {{\"a\": {{}}}}, \"pad\": \"{}\"}}", "p".repeat(1100));
+        let (pin_dir, _fixture) = g825_fixture("e", body.as_bytes());
+        let _pin = EnvGuard::arm("T9_MODELS_PIN_DIR", Some(pin_dir.to_str().unwrap()));
+        let _planted = EnvGuard::arm("COLORTERM", Some("rig2-g892-proof"));
+        let rust = sandbox("g892rs", 0);
+        let _sweep = Sweep(rust.root.clone());
+        let stage = RefStage {
+            bun: PathBuf::from("/nonexistent/stage/bun"),
+            entry: PathBuf::from("/nonexistent/stage/entry.ts"),
+            project: rust.root.join("project"),
+        };
+        let port_cmd = rust.command(Path::new("/bin/true"));
+        let ref_cmd = rust.command_ref(&stage, Path::new("/bin/true"));
+        for (label, cmd) in [("port", port_cmd), ("ref", ref_cmd)] {
+            let colorterm = cmd
+                .get_envs()
+                .find(|(key, _)| *key == "COLORTERM")
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()));
+            assert_eq!(
+                colorterm, None,
+                "G-892 ({label}): a planted COLORTERM must not reach the {label} end (the \
+                 terminal-detection family is pinned to unset)"
+            );
+        }
+    }
+
+    /// G-892 (c): the census intersection still passes — PATH and SHELL
+    /// reach both ends (the ends read them; the exec and the bash tool
+    /// need them), and TERM is pinned to the sandbox's xterm-256color.
+    #[test]
+    fn g892_allowlist_passes_the_census_intersection() {
+        let body = format!("{{\"providers\": {{\"a\": {{}}}}, \"pad\": \"{}\"}}", "q".repeat(1100));
+        let (pin_dir, _fixture) = g825_fixture("f", body.as_bytes());
+        let _pin = EnvGuard::arm("T9_MODELS_PIN_DIR", Some(pin_dir.to_str().unwrap()));
+        let rust = sandbox("g892pos", 0);
+        let _sweep = Sweep(rust.root.clone());
+        let stage = RefStage {
+            bun: rust.root.join("bin/bun"),
+            entry: PathBuf::from("/nonexistent/entry.ts"),
+            project: rust.root.join("project"),
+        };
+        for cmd in [rust.command(Path::new("/bin/true")), rust.command_ref(&stage, Path::new("/bin/true"))]
+        {
+            let env: std::collections::BTreeMap<String, String> = cmd
+                .get_envs()
+                .filter_map(|(key, value)| {
+                    value.map(|v| (key.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+                })
+                .collect();
+            assert!(env.contains_key("PATH"), "PATH reaches the end (exec + resolution)");
+            assert!(env.contains_key("SHELL"), "SHELL reaches the end (the bash tool reads it)");
+            assert_eq!(
+                env.get("TERM").map(String::as_str),
+                Some("xterm-256color"),
+                "TERM is pinned by the sandbox env, never the host's"
+            );
+        }
+    }
+
+    // -- G-845: the bands + the owner report --------------------------------
+
+    /// Both managed-service bands sit STRICTLY BELOW the kernel's live
+    /// ephemeral low end (read from the same proc file the rig reads)
+    /// and stay disjoint — a kernel source port can never take a rig
+    /// band port. RED on the unfixed tree: the rust band 20000-40000
+    /// and the ref band 50000-60000 both sat INSIDE the range.
+    #[test]
+    fn g845_bands_sit_below_the_ephemeral_range() {
+        let text =
+            std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").expect("proc");
+        let mut parts = text.split_whitespace();
+        let low: u32 = parts.next().unwrap().parse().expect("the range's low end");
+        let (rust_band, ref_band) = service_port_bands();
+        assert!(
+            rust_band.1 <= low,
+            "the rust band {:?} must sit strictly below the ephemeral low end {low}",
+            rust_band
+        );
+        assert!(
+            ref_band.1 <= low,
+            "the ref band {:?} must sit strictly below the ephemeral low end {low}",
+            ref_band
+        );
+        assert!(rust_band.1 <= ref_band.0, "the ends stay disjoint");
+        assert!(rust_band.0 >= 1024 && ref_band.0 >= 1024, "never dip into the reserved floor");
+        // Every port a fresh sandbox picks is below the low end too
+        // (many roots — the hash lands anywhere in the band).
+        for index in 0..40u32 {
+            let root = Path::new("/tmp/opencode")
+                .join(format!("t9-rig2-g845-{}-{index}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).expect("root");
+            let _sweep = Sweep(root.clone());
+            let port = adaptive_service_port(&root);
+            assert!(
+                u32::from(port) < low,
+                "a picked rust port {port} must sit below the ephemeral low end {low}"
+            );
+        }
+    }
+
+    /// G-845: the synthetic kernel-rule collision — an ESTABLISHED
+    /// loopback connection with SOURCE port P (bound explicitly, the
+    /// shape a kernel source port takes from the OLD in-range band)
+    /// makes a later `listen` on P fail EADDRINUSE even though a probe
+    /// had bound P first. The owner report names the holder (state,
+    /// pid, cmdline — the synthetic holder is THIS test process).
+    #[test]
+    fn g845_owner_report_names_the_synthetic_collisions_holder() {
+        // A listener on an ephemeral port...
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let service_port = listener.local_addr().expect("addr").port();
+        // ...and a connection whose SOURCE port is an explicit in-band
+        // port (bind before connect — libc, no socket2 dep).
+        let victim_port: u16 = 21_234;
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            assert!(fd >= 0, "socket");
+            let addr = libc::sockaddr_in {
+                sin_family: libc::AF_INET as u16,
+                sin_port: service_port.to_be(),
+                sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes([127, 0, 0, 1]) },
+                sin_zero: std::mem::zeroed(),
+            };
+            let bind_rc = libc::bind(
+                fd,
+                &addr as *const libc::sockaddr_in as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_in>() as u32,
+            );
+            assert_eq!(bind_rc, 0, "bind the source port {victim_port}");
+            let connect_rc = libc::connect(
+                fd,
+                &addr as *const libc::sockaddr_in as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_in>() as u32,
+            );
+            assert_eq!(connect_rc, 0, "connect with the explicit source port");
+            // The kernel rule: a listen on the ESTABLISHED source port
+            // fails EADDRINUSE although a probe bound it first.
+            let probe = std::net::TcpListener::bind(("127.0.0.1", victim_port));
+            assert!(
+                probe.is_err(),
+                "an ESTABLISHED connection with source port {victim_port} must block a listen \
+                 on it (the kernel rule the old in-range bands raced)"
+            );
+            // The owner report names the holder: ESTABLISHED, this
+            // process, its cmdline.
+            let report = port_owner_report(victim_port);
+            assert!(
+                report.contains("ESTABLISHED"),
+                "the report names the socket state: {report}"
+            );
+            assert!(
+                report.contains(&format!("pid {}", std::process::id())),
+                "the report names the owning pid: {report}"
+            );
+            libc::close(fd);
+        }
+    }
+
+    // -- G-828: the per-end resolutions -------------------------------------
+
+    /// The ref resolution names a SHADOW rg first on the ref PATH (the
+    /// shim dir precedes the staged bin dir): the old [G-798] line
+    /// printed the pin file's version while the end ran the other.
+    #[test]
+    fn g828_ref_resolution_names_the_shadow_rg() {
+        let rust = sandbox("g828", 0);
+        let _sweep = Sweep(rust.root.clone());
+        let mut rust = rust;
+        let bin_dir = rust.root.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        let staged = bin_dir.join("rg");
+        std::fs::write(&staged, b"staged-pin-bytes").expect("staged rg");
+        let shim_dir = rust.root.join("shimstage");
+        std::fs::create_dir_all(shim_dir.join("shims")).expect("shims dir");
+        let shadow = shim_dir.join("shims/rg");
+        std::fs::write(&shadow, "#!/bin/sh\necho 'ripgrep 14.1.1-shadow'\n").expect("shadow rg");
+        set_exec_bit(&shadow);
+        rust.shim_dir = Some(shim_dir);
+        let resolution = ref_rg_resolution(&rust, &bin_dir);
+        assert_eq!(
+            resolution.path.as_deref(),
+            Some(shadow.as_path()),
+            "the ref's which must name the SHADOW rg (first on the PATH), not the staged pin"
+        );
+        // Without the shim dir the staged bin dir's rg is first.
+        rust.shim_dir = None;
+        let plain = ref_rg_resolution(&rust, &bin_dir);
+        assert_eq!(plain.path.as_deref(), Some(staged.as_path()));
+        assert_eq!(plain.sha256.as_deref(), Some(sha256_hex(b"staged-pin-bytes").as_str()));
+    }
+
+    /// The port resolution mirrors the port's order: the env override
+    /// (the harness-set pin) first, then the bundled binary, then PATH.
+    #[test]
+    fn g828_port_resolution_mirrors_the_ports_order() {
+        let pin = PathBuf::from("/pin/dir/rg");
+        let override_resolution = port_rg_resolution(Some(&pin));
+        assert_eq!(override_resolution.path.as_deref(), Some(pin.as_path()));
+        // Without a pin the mirror walks bundled/PATH — the report
+        // says what it found, or none (the end would download).
+        let fallback = port_rg_resolution(None);
+        let known = fallback
+            .path
+            .as_ref()
+            .is_some_and(|path| path.ends_with("/rg"));
+        assert!(
+            known || fallback.path.is_none(),
+            "the mirror reports a PATH/bundled rg or none — never a guess: {:?}",
+            fallback.path
+        );
+    }
+
+    // -- G-896: the progress kill-switch ------------------------------------
+
+    /// The ref children carry `CI=1` (the VERIFIED Bun 1.4.2
+    /// TTY-progress kill-switch; the reference's own code never reads
+    /// it) and the PORT side does NOT (the port's permission-prompt
+    /// gate reads CI — oc-cli run/noninteractive.rs:397).
+    #[test]
+    fn g896_ci_reaches_the_ref_children_not_the_port() {
+        let body = format!("{{\"providers\": {{\"a\": {{}}}}, \"pad\": \"{}\"}}", "h".repeat(1100));
+        let (pin_dir, _fixture) = g825_fixture("g", body.as_bytes());
+        let _pin = EnvGuard::arm("T9_MODELS_PIN_DIR", Some(pin_dir.to_str().unwrap()));
+        let rust = sandbox("g896", 0);
+        let _sweep = Sweep(rust.root.clone());
+        let stage = RefStage {
+            bun: rust.root.join("bin/bun"),
+            entry: PathBuf::from("/nonexistent/entry.ts"),
+            project: rust.root.join("project"),
+        };
+        let ref_env: Vec<(String, String)> = rust
+            .env_ref(&stage)
+            .into_iter()
+            .filter(|(key, _)| key == "CI")
+            .collect();
+        assert_eq!(
+            ref_env,
+            vec![("CI".to_owned(), "1".to_owned())],
+            "the ref children carry CI=1 (Bun's TTY progress off)"
+        );
+        let port_env: Vec<(String, String)> = rust
+            .env()
+            .into_iter()
+            .filter(|(key, _)| key == "CI")
+            .collect();
+        assert!(
+            port_env.is_empty(),
+            "the port side must NOT carry CI (its permission-prompt gate reads it)"
+        );
+    }
+
+    // -- G-869: read-only staging -------------------------------------------
+
+    /// Staged directories are 0555 when the tree is read-only — the
+    /// doc always promised it; the code set 0o755. RED on the unfixed
+    /// tree.
+    #[test]
+    fn g869_readonly_dirs_are_0555() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new("/tmp/opencode").join(format!("t9-rig2-g869-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src/sub")).expect("source tree");
+        std::fs::write(root.join("src/a.txt"), "a").expect("file");
+        std::fs::write(root.join("src/sub/b.txt"), "b").expect("file");
+        let _sweep = Sweep(root.clone());
+        let target = root.join("staged");
+        copy_tree_readonly(&root.join("src"), &target, false);
+        let dir_mode = std::fs::metadata(&target).expect("staged dir").permissions().mode() & 0o777;
+        let sub_mode =
+            std::fs::metadata(target.join("sub")).expect("staged sub").permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o555, "the staged ROOT dir is 0555 (the doc's promise)");
+        assert_eq!(sub_mode, 0o555, "every staged dir is 0555 (the doc's promise)");
+        let file_mode =
+            std::fs::metadata(target.join("a.txt")).expect("staged file").permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o444, "the staged files stay 0444");
+        // The writable confounder keeps 0755/0644.
+        let writable_target = root.join("staged-w");
+        copy_tree_readonly(&root.join("src"), &writable_target, true);
+        let writable_mode =
+            std::fs::metadata(&writable_target).expect("dir").permissions().mode() & 0o777;
+        assert_eq!(writable_mode, 0o755, "the writable confounder keeps 0755 dirs");
+        // remove_tree still clears the bits (the sweep proves it).
+    }
+
+    // -- sha256 sanity -------------------------------------------------------
+
+    /// The pure sha256 against known vectors (the digest pins' base).
+    #[test]
+    fn rig2_sha256_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"The quick brown fox jumps over the lazy dog"),
+            "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
+        );
     }
 }

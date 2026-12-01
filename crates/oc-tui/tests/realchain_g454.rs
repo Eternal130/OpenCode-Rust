@@ -71,7 +71,7 @@ fn wait_plugins_loaded(
     server: &realchain_harness::ManagedServer,
     specs: &[String],
     cap: Duration,
-) -> bool {
+) -> Option<Vec<String>> {
     let bare: Vec<String> = specs
         .iter()
         .map(|spec| spec.rsplit_once('@').map_or(spec.clone(), |(pkg, _)| pkg.to_owned()))
@@ -90,14 +90,23 @@ fn wait_plugins_loaded(
                         .map(str::to_owned)
                         .collect::<Vec<String>>()
                 })
-            })
-            .is_some_and(|ids| bare.iter().all(|want| ids.contains(want)));
-        if status == 200 && loaded {
-            return true;
+            });
+        if let Some(ids) = loaded {
+            if status == 200 {
+                let missing: Vec<String> = bare
+                    .iter()
+                    .filter(|want| !ids.contains(want))
+                    .cloned()
+                    .collect();
+                if missing.is_empty() {
+                    return None;
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    false
+    // The deadline verdict: the specs still missing from /api/plugin.
+    Some(bare)
 }
 
 /// The reply wait, gated by ARRIVAL: poll the needle, but stop once
@@ -164,7 +173,20 @@ fn run(tag: &str, only: Option<&str>, writable: bool) -> (bool, u64, Vec<String>
     // would carry the plugin-less request shape and false-hit the
     // plain corpus. Wait on the daemon's plugin table (bounded by
     // the old 8 s padding) instead of sleeping past it.
-    let _plugins_ready = wait_plugins_loaded(&server, &specs, Duration::from_secs(8));
+    // G-891 (rig2): the wait's verdict is ASSERTED — it used to be
+    // discarded (`let _plugins_ready = …`), so a slow machine could
+    // run the plugin-less shape against the plain corpus and PASS.
+    // The message names the tag, the specs still missing from
+    // /api/plugin, and the elapsed time.
+    let plugins_wait_started = Instant::now();
+    let plugins_missing = wait_plugins_loaded(&server, &specs, Duration::from_secs(8));
+    assert!(
+        plugins_missing.is_none(),
+        "G454 {tag}: the plugins never loaded within the 8 s wait — specs still missing from \
+         /api/plugin: {plugins_missing:?} (elapsed {:?}) — the send below would carry the \
+         plugin-less request shape and false-hit the plain corpus",
+        plugins_wait_started.elapsed()
+    );
     // Ordering floor for the load-reply → dispatch settle.
     settle(1);
     let home = rust_tui.screen_text();
