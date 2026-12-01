@@ -5634,24 +5634,28 @@ mod rig2_unit_tests {
     /// trace in any export. RED on the unfixed tree (the stage trusted
     /// mtime alone — the trailing panic carries the G-825 tag).
     #[test]
-    #[should_panic(expected = "G-825")]
     fn g825_non_json_body_fails_the_stage() {
         let _proxy = EnvGuard::arm("https_proxy", Some("http://127.0.0.1:1"));
         let (pin_dir, _sweep) = g825_fixture("a", format!("not json at all {}", "n".repeat(1100)).as_bytes());
         let _knob = EnvGuard::arm("T9_MODELS_PIN_DIR", Some(pin_dir.to_str().unwrap()));
-        let staged = stage_models_catalog();
-        panic!("G-825: the non-JSON body must fail the stage — got {staged:?}");
+        let outcome = std::panic::catch_unwind(stage_models_catalog);
+        assert!(
+            outcome.is_err(),
+            "G-825: the non-JSON staged body must fail the stage — got {outcome:?}"
+        );
     }
 
     /// An EMPTY body fails the stage the same way.
     #[test]
-    #[should_panic(expected = "G-825")]
     fn g825_empty_body_fails_the_stage() {
         let _proxy = EnvGuard::arm("https_proxy", Some("http://127.0.0.1:1"));
         let (pin_dir, _sweep) = g825_fixture("b", b"");
         let _knob = EnvGuard::arm("T9_MODELS_PIN_DIR", Some(pin_dir.to_str().unwrap()));
-        let staged = stage_models_catalog();
-        panic!("G-825: the empty body must fail the stage — got {staged:?}");
+        let outcome = std::panic::catch_unwind(stage_models_catalog);
+        assert!(
+            outcome.is_err(),
+            "G-825: the empty staged body must fail the stage — got {outcome:?}"
+        );
     }
 
     /// A tampered file after staging fails AT USE (the per-call digest
@@ -5659,7 +5663,6 @@ mod rig2_unit_tests {
     /// RED on the unfixed tree: the use path re-checked nothing (the
     /// trailing panic carries the G-825 tag).
     #[test]
-    #[should_panic(expected = "G-825")]
     fn g825_digest_mismatch_fails_at_use() {
         let _proxy = EnvGuard::arm("https_proxy", Some("http://127.0.0.1:1"));
         let (pin_dir, _sweep) = g825_fixture(
@@ -5675,8 +5678,11 @@ mod rig2_unit_tests {
         );
         std::fs::write(&catalog, format!("{{\"tampered\": \"{}\"}}", "z".repeat(1100)))
             .expect("tamper the staged body");
-        let _ = models_catalog_file();
-        panic!("G-825: the tampered body must fail at use — the digest re-check was not reached");
+        let outcome = std::panic::catch_unwind(models_catalog_file);
+        assert!(
+            outcome.is_err(),
+            "G-825: the tampered staged body must fail at use — the digest re-check did not              refuse it (got {outcome:?})"
+        );
     }
 
     /// The good path: a valid body with a matching sidecar stages, and
