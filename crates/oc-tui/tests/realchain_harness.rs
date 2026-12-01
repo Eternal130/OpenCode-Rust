@@ -6119,38 +6119,246 @@ mod rig2_unit_tests {
         );
     }
 
+    // -- G-904/WP1 (rig2b): the nonroot re-exec mechanism -------------------
+
+    /// G-904/WP1 (rig2b) — the NONROOT RE-EXEC marker: set in the child
+    /// the mechanism re-executes below; the body keys on it to run
+    /// directly instead of recursing into another re-exec.
+    const NONROOT_MARKER: &str = "T9_NONROOT_CHILD";
+
+    /// G-904/WP1 (rig2b) — the NONROOT RE-EXEC mechanism. This dev box
+    /// runs as root, and root ignores the 0o555/0o444 permission bits,
+    /// so the chmod-order defect (G-904) is invisible to a plain
+    /// root-run gate; the CI runner is NOT root (the book's evidence:
+    /// `exec_defaults_error_protocol` passes there). A leg whose body
+    /// must run as an unprivileged uid runs the body DIRECTLY when the
+    /// process already is unprivileged (the CI runner), and when it
+    /// runs as root re-executes ITS OWN TEST BINARY under
+    /// `setpriv --reuid=65534 --regid=65534 --clear-groups`
+    /// (nobody/nogroup) with `--exact <full test name> --nocapture` and
+    /// this marker env: the parent asserts the child's exit status and
+    /// prints its output — the same outcome the unprivileged branch
+    /// asserts. The test binary and every path the body writes must be
+    /// reachable by uid 65534: `/tmp/opencode` is 1777 and the
+    /// repository and target directories are 0755 (read from this box
+    /// at dispatch); the child's HOME points at its own `/tmp/opencode`
+    /// fixture dir. The full libtest name is the test's module path
+    /// WITHOUT the leading crate name (libtest strips it;
+    /// `module_path!()` keeps it) plus the fn name — the harness is
+    /// `#[path]`-included under a different module path by every
+    /// realchain binary, so the name is derived per binary, not
+    /// hand-written.
+    fn nonroot_body_or_reexec(name: &str, body: impl FnOnce()) {
+        if std::env::var_os(NONROOT_MARKER).is_some() {
+            // The re-exec child: the body runs here, as the uid setpriv chose.
+            body();
+            return;
+        }
+        if unsafe { libc::getuid() } != 0 {
+            // Already unprivileged (the CI runner): the body runs here.
+            body();
+            return;
+        }
+        // Root (the dev box): re-execute this test binary as nobody.
+        let exe = std::env::current_exe().expect("G-904: the test binary path");
+        let home = Path::new("/tmp/opencode").join(format!("t9-rig2b-home-{}", std::process::id()));
+        std::fs::create_dir_all(&home).expect("G-904: the child HOME fixture dir");
+        // libtest names a test by its module path from the CRATE ROOT
+        // (the leading crate name stripped) — `module_path!()` carries
+        // the crate name, so it is dropped here.
+        let module = module_path!();
+        let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+        let mut cmd = std::process::Command::new("/usr/bin/setpriv");
+        cmd.arg("--reuid=65534")
+            .arg("--regid=65534")
+            .arg("--clear-groups")
+            .arg(&exe)
+            .arg("--exact")
+            .arg(format!("{module}::{name}"))
+            .arg("--nocapture")
+            .env(NONROOT_MARKER, "1")
+            .env("HOME", &home)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = cmd.spawn().expect("G-904: the setpriv re-exec spawn");
+        let pid = child.id();
+        let output = child.wait_with_output().expect("G-904: wait for the re-exec child");
+        println!(
+            "G-904 nonroot re-exec: child pid {pid}, status {:?}\n--- child stdout ---\n{}\n--- \
+             child stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let _ = remove_tree(&home);
+        assert!(
+            output.status.success(),
+            "G-904: the unprivileged re-exec of {name} (uid 65534) failed with {:?} — the chmod \
+             order is broken for a non-root uid (child output above)",
+            output.status
+        );
+    }
+
     // -- G-869: read-only staging -------------------------------------------
 
     /// Staged directories are 0555 when the tree is read-only — the
     /// doc always promised it; the code set 0o755. RED on the unfixed
     /// tree.
+    ///
+    /// G-904 (rig2b): the chmod ORDER was broken for a non-root uid —
+    /// the parent went 0555 BEFORE its children were created (CI run
+    /// 46622296834 panicked `mkdir …/staged/sub: Permission denied` in
+    /// all 37 binaries; the runner is NOT root, and a root-run gate is
+    /// blind to it) — so the body now runs through the NONROOT RE-EXEC
+    /// (WP1 above) when this process is root: the order is exercised
+    /// under uid 65534 everywhere, not only on the CI runner.
     #[test]
     fn g869_readonly_dirs_are_0555() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = Path::new("/tmp/opencode").join(format!("t9-rig2-g869-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("src/sub")).expect("source tree");
-        std::fs::write(root.join("src/a.txt"), "a").expect("file");
-        std::fs::write(root.join("src/sub/b.txt"), "b").expect("file");
-        let _sweep = Sweep(root.clone());
-        let target = root.join("staged");
-        copy_tree_readonly(&root.join("src"), &target, false);
-        let dir_mode = std::fs::metadata(&target).expect("staged dir").permissions().mode() & 0o777;
-        let sub_mode =
-            std::fs::metadata(target.join("sub")).expect("staged sub").permissions().mode() & 0o777;
-        assert_eq!(dir_mode, 0o555, "the staged ROOT dir is 0555 (the doc's promise)");
-        assert_eq!(sub_mode, 0o555, "every staged dir is 0555 (the doc's promise)");
-        let file_mode =
-            std::fs::metadata(target.join("a.txt")).expect("staged file").permissions().mode()
+        nonroot_body_or_reexec("g869_readonly_dirs_are_0555", || {
+            use std::os::unix::fs::PermissionsExt;
+            let uid = unsafe { libc::getuid() };
+            assert!(uid != 0, "G-904/WP1: the body must run unprivileged (uid {uid})");
+            let root =
+                Path::new("/tmp/opencode").join(format!("t9-rig2-g869-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("src/sub")).expect("source tree");
+            std::fs::write(root.join("src/a.txt"), "a").expect("file");
+            std::fs::write(root.join("src/sub/b.txt"), "b").expect("file");
+            let _sweep = Sweep(root.clone());
+            let target = root.join("staged");
+            copy_tree_readonly(&root.join("src"), &target, false);
+            let dir_mode =
+                std::fs::metadata(&target).expect("staged dir").permissions().mode() & 0o777;
+            let sub_mode =
+                std::fs::metadata(target.join("sub")).expect("staged sub").permissions().mode()
+                    & 0o777;
+            assert_eq!(dir_mode, 0o555, "the staged ROOT dir is 0555 (the doc's promise)");
+            assert_eq!(sub_mode, 0o555, "every staged dir is 0555 (the doc's promise)");
+            let file_mode = std::fs::metadata(target.join("a.txt"))
+                .expect("staged file")
+                .permissions()
+                .mode()
                 & 0o777;
-        assert_eq!(file_mode, 0o444, "the staged files stay 0444");
-        // The writable confounder keeps 0755/0644.
-        let writable_target = root.join("staged-w");
-        copy_tree_readonly(&root.join("src"), &writable_target, true);
-        let writable_mode =
-            std::fs::metadata(&writable_target).expect("dir").permissions().mode() & 0o777;
-        assert_eq!(writable_mode, 0o755, "the writable confounder keeps 0755 dirs");
-        // remove_tree still clears the bits (the sweep proves it).
+            assert_eq!(file_mode, 0o444, "the staged files stay 0444");
+            // The writable confounder keeps 0755/0644.
+            let writable_target = root.join("staged-w");
+            copy_tree_readonly(&root.join("src"), &writable_target, true);
+            let writable_mode = std::fs::metadata(&writable_target)
+                .expect("dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(writable_mode, 0o755, "the writable confounder keeps 0755 dirs");
+            // remove_tree still clears the bits (the sweep proves it).
+        });
+    }
+
+    // -- G-904 (rig2b): read-only staging + sweep for a non-root uid --------
+
+    /// G-904 (rig2b) — the read-only staging AND its sweep, as a
+    /// NON-ROOT uid (through the WP1 re-exec above when this process
+    /// is root): stage a read-only tree — the REAL plugin payload
+    /// through `stage_plugins`' path (`stage_plugins_g454`, the very
+    /// function `stage_plugins` delegates to; the SUPERPOWERS payload,
+    /// the smaller of the two at 2.8 MB, keeps the 22 copies per gate
+    /// cheap — the 172 MB oh-my-opencode-slim payload stays with the
+    /// pair/w13 plugin scenarios) when the payload registry root is
+    /// readable by THIS uid (this box: the main checkout's payload is
+    /// world-readable); else (the CI runner, which provisions no
+    /// payload) a SYNTHETIC tree through the same
+    /// `copy_tree_readonly`. Every staged dir must be 0555 and every
+    /// file 0444, and the whole sandbox root must sweep clean through
+    /// `remove_tree` as the same uid. RED on the unfixed tree: the
+    /// chmod order breaks BOTH the staging (a child created inside the
+    /// 0555 parent) and the sweep (children removed while the parent
+    /// is still 0555) for a non-root uid.
+    #[test]
+    fn g904_readonly_staging_and_sweep_nonroot() {
+        nonroot_body_or_reexec("g904_readonly_staging_and_sweep_nonroot", g904_body);
+    }
+
+    fn g904_body() {
+        let uid = unsafe { libc::getuid() };
+        assert!(uid != 0, "G-904/WP1: the body must run unprivileged (uid {uid})");
+        let sb = sandbox("g904", 0);
+        let root = sb.root.clone();
+        // Real vs synthetic: the payload registry root must be readable
+        // by THIS uid — a metadata check alone can pass while the bytes
+        // stay unreadable, so a real FILE is read.
+        let real_payload = PLUGIN_SPECS.iter().any(|(name, _)| {
+            plugin_payload_stamp(&plugin_payload_root().join(name))
+                .is_some_and(|stamp| std::fs::read(stamp.join("package.json")).is_ok())
+        });
+        let staged_roots: Vec<PathBuf> = if real_payload {
+            let specs = stage_plugins_g454(&sb, false, Some("superpowers"), false);
+            assert_eq!(specs.len(), 1, "G-904: the one restricted spec staged ({specs:?})");
+            let spec = specs[0].as_str();
+            let (_, version) = spec.rsplit_once('@').expect("pinned plugin spec");
+            let package = spec[..spec.len() - version.len() - 1].to_owned();
+            vec![sb
+                .root
+                .join("xdg-cache")
+                .join("opencode-rust")
+                .join("npm")
+                .join(format!("{package}@{version}"))
+                .join(PAYLOAD_STAMP)]
+        } else {
+            // The CI runner provisions no payload: a synthetic tree
+            // through the same read-only staging.
+            let src = root.join("synthetic-src");
+            std::fs::create_dir_all(src.join("sub")).expect("synthetic source tree");
+            std::fs::write(src.join("a.txt"), "a").expect("synthetic file");
+            std::fs::write(src.join("sub/b.txt"), "b").expect("synthetic file");
+            let target = root.join("staged-syn");
+            copy_tree_readonly(&src, &target, false);
+            vec![target]
+        };
+        for staged_root in &staged_roots {
+            g904_assert_readonly_tree(staged_root);
+        }
+        // The sweep: the whole sandbox root removed as THIS uid —
+        // `remove_tree` must clear the read-only bit on the way IN
+        // (pre-order) or the 0555 staged subtree is unremovable for a
+        // non-root uid.
+        remove_tree(&root)
+            .unwrap_or_else(|e| panic!("G-904: the sweep of {} failed: {e}", root.display()));
+        assert!(
+            !root.exists(),
+            "G-904: the read-only staged tree is swept clean as uid {uid}"
+        );
+    }
+
+    /// G-904 — every dir 0555, every file 0444, under `root` (the
+    /// staged read-only tree; `copy_tree_readonly` follows symlinks, so
+    /// the staged tree itself carries none).
+    fn g904_assert_readonly_tree(root: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            let meta =
+                std::fs::metadata(&path).unwrap_or_else(|e| panic!("G-904: stat {}: {e}", path.display()));
+            if meta.is_dir() {
+                assert_eq!(
+                    meta.permissions().mode() & 0o777,
+                    0o555,
+                    "G-904: the staged dir {} must be 0555",
+                    path.display()
+                );
+                for entry in std::fs::read_dir(&path)
+                    .unwrap_or_else(|e| panic!("G-904: read {}: {e}", path.display()))
+                    .flatten()
+                {
+                    stack.push(entry.path());
+                }
+            } else {
+                assert_eq!(
+                    meta.permissions().mode() & 0o777,
+                    0o444,
+                    "G-904: the staged file {} must be 0444",
+                    path.display()
+                );
+            }
+        }
     }
 
     // -- sha256 sanity -------------------------------------------------------
