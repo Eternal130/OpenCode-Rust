@@ -924,8 +924,9 @@ impl FuzzPty {
                     // cache the FULL status for exit_code() (G-810: the
                     // raw waitpid bits rebuild an `ExitStatus`, which
                     // keeps the signal and the core-dump flag).
+                    use std::os::unix::process::ExitStatusExt as RawStatus;
                     self.reaped =
-                        Some(<std::process::ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(status));
+                        Some(<std::process::ExitStatus as RawStatus>::from_raw(status));
                 }
             }
         }

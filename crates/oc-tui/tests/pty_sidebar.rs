@@ -465,7 +465,8 @@ impl ForeignSocket {
             "/tmp/code-{}-{nanos}",
             std::process::id()
         ));
-        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind the stray socket");
+        let listener =
+            std::os::unix::net::UnixListener::bind(&path).expect("bind the stray socket");
         Self { path, _listener: listener }
     }
 }
@@ -604,7 +605,8 @@ fn g808_foreign_socket_paired_leg() {
     let ref_from = ref_tui.raw_len();
     rust_tui.write(b"hello\r");
     ref_tui.write(b"hello\r");
-    let rust_replied = rust_tui.wait_for(b"REALCHAIN-REPLAY-OK", rust_from, Duration::from_secs(45));
+    let rust_replied =
+        rust_tui.wait_for(b"REALCHAIN-REPLAY-OK", rust_from, Duration::from_secs(45));
     let ref_replied = ref_tui.wait_for(b"REALCHAIN-REPLAY-OK", ref_from, Duration::from_secs(60));
     eprintln!("g808 paired leg: reply rust={rust_replied} ref={ref_replied}");
     // THE QUESTION (G-808): does each end's sidebar section still
@@ -659,9 +661,12 @@ fn g808_foreign_socket_paired_leg() {
                 let path = entry.path();
                 if path.is_dir() {
                     stack.push(path);
-                } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".log")) {
+                } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.ends_with(".log")
+                }) {
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("log");
-                    let _ = std::fs::copy(&path, evidence_dir.join(format!("stab2-g808-{side}-{name}")));
+                    let target = evidence_dir.join(format!("stab2-g808-{side}-{name}"));
+                    let _ = std::fs::copy(&path, target);
                 }
             }
         }
