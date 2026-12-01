@@ -564,9 +564,18 @@ fn v19sa_select_action_reset_pair() {
     );
     let trace_path =
         wt_root().join(".test-logs").join(format!("v19sa-polls-{}.log", std::process::id()));
-    std::fs::create_dir_all(trace_path.parent().expect("log dir")).expect("create log dir");
-    std::fs::write(&trace_path, &reopen_trace).expect("write the v19sa poll trace");
-    eprintln!("v19sa poll trace: {}", trace_path.display());
+    // C6 (stab2 round 3): the poll trace is DIAGNOSTICS — best-effort.
+    // The path derives from the compile-time `wt_root()` (raw
+    // CARGO_MANIFEST_DIR), so a binary compiled in a since-deleted
+    // worktree would either resurrect the directory or FAIL the test
+    // for a trace's sake (the book's deleted-worktree pitfall).
+    if let Err(error) = std::fs::create_dir_all(trace_path.parent().expect("log dir"))
+        .and_then(|()| std::fs::write(&trace_path, &reopen_trace))
+    {
+        eprintln!("v19sa poll trace UNWRITABLE (diagnostics only, not a failure): {error}");
+    } else {
+        eprintln!("v19sa poll trace: {}", trace_path.display());
+    }
     rig.write_both(b"\t");
     settle(1); // the footer-action focus repaint
     export_state(&rig, "v19sa", "tab2");
@@ -630,9 +639,18 @@ fn v19rn_rename_success_pair() {
     );
     let trace_path =
         wt_root().join(".test-logs").join(format!("v19rn-polls-{}.log", std::process::id()));
-    std::fs::create_dir_all(trace_path.parent().expect("log dir")).expect("create log dir");
-    std::fs::write(&trace_path, &trace).expect("write the v19rn poll trace");
-    eprintln!("v19rn poll trace: {}", trace_path.display());
+    // C6 (stab2 round 3): the poll trace is DIAGNOSTICS — best-effort.
+    // The path derives from the compile-time `wt_root()` (raw
+    // CARGO_MANIFEST_DIR), so a binary compiled in a since-deleted
+    // worktree would either resurrect the directory or FAIL the test
+    // for a trace's sake (the book's deleted-worktree pitfall).
+    if let Err(error) = std::fs::create_dir_all(trace_path.parent().expect("log dir"))
+        .and_then(|()| std::fs::write(&trace_path, &trace))
+    {
+        eprintln!("v19rn poll trace UNWRITABLE (diagnostics only, not a failure): {error}");
+    } else {
+        eprintln!("v19rn poll trace: {}", trace_path.display());
+    }
     settle(1); // the prompt's prefill repaint
     export_state(&rig, "v19rn", "open");
     // Type the suffix (the input carries the current title): the new
