@@ -521,8 +521,29 @@ fn g808_foreign_socket_paired_leg() {
     let rust_specs = stage_plugins(&rust, false);
     let ref_specs = stage_plugins(&refbox, true);
     assert_eq!(rust_specs, ref_specs, "both ends must carry the SAME plugin specs");
-    rust.write_config(&[], "replay/claude-opus-4-7");
-    refbox.write_ref_config(&[], "replay/claude-opus-4-7");
+    let specs: Vec<&str> = rust_specs.iter().map(String::as_str).collect();
+    rust.write_config_ext(&[], "replay/claude-opus-4-7", &specs);
+    refbox.write_ref_config_ext(&[], "replay/claude-opus-4-7", &specs);
+    // The w13-omo rig's G-455③ pin: the plugin's builtin REMOTE MCP
+    // set is pinned to the deterministic half (`context7` disabled
+    // through the plugin's OWN config file) so the boot's network
+    // fetches stay deterministic on both ends.
+    for dirs in [
+        rust.root.join("home/.config/opencode"),
+        rust.root.join("xdg-config/opencode"),
+        refbox.root.join("xdg-config/opencode"),
+        refbox.root.join("home/.config/opencode"),
+    ]
+    .into_iter()
+    {
+        std::fs::create_dir_all(&dirs).expect("plugin config dir");
+        std::fs::write(
+            dirs.join("oh-my-opencode-slim.json"),
+            serde_json::to_string_pretty(&serde_json::json!({ "disabled_mcps": ["context7"] }))
+                .unwrap(),
+        )
+        .expect("write omo plugin config");
+    }
     let stage = ref_stage(&refbox);
     ref_service_stop(&refbox, &stage);
     let server = service_start(&rust);
@@ -602,6 +623,26 @@ fn g808_foreign_socket_paired_leg() {
         ],
         None,
     );
+    // The log evidence: both ends' plugin-boot logs (the port's
+    // `<state>/tui.log` carries the `plugin-host: …` lines; the ref's
+    // own log tree carries its loader's) are snapshotted beside the
+    // frames BEFORE the rig sweep removes the sandbox trees.
+    let evidence_dir = wt_logs();
+    for (side, root) in [("port", &rust.root), ("ref", &refbox.root)] {
+        let mut stack = vec![root.join("xdg-state"), root.join("xdg-data")];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".log")) {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("log");
+                    let _ = std::fs::copy(&path, evidence_dir.join(format!("stab2-g808-{side}-{name}")));
+                }
+            }
+        }
+    }
     // The rig teardown (the TUIs, the services, the sandbox trees).
     rust_tui.shutdown(Duration::from_secs(10));
     ref_tui.shutdown(Duration::from_secs(10));
@@ -610,4 +651,15 @@ fn g808_foreign_socket_paired_leg() {
     drop(gateway);
     drop(_lane);
     drop(socket);
+}
+
+/// `.test-logs` under the worktree root (the paired leg's evidence
+/// files land beside the diff reports).
+fn wt_logs() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crate parent")
+        .parent()
+        .expect("worktree root")
+        .join(".test-logs")
 }
