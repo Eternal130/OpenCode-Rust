@@ -243,9 +243,9 @@ fn wait_both_screens_traced(
             ref_ok = ref_tui.screen_text().contains(needle);
         }
         let elapsed = start.elapsed().as_millis();
-        let _ = write!(
+        let _ = writeln!(
             trace,
-            "[v19rn poll] +{elapsed:>6}ms needle={needle:?} rust={} ref={}\n",
+            "[v19rn poll] +{elapsed:>6}ms needle={needle:?} rust={} ref={}",
             yn(rust_ok),
             yn(ref_ok)
         );
