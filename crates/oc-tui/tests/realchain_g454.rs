@@ -71,7 +71,7 @@ fn wait_plugins_loaded(
     server: &realchain_harness::ManagedServer,
     specs: &[String],
     cap: Duration,
-) -> bool {
+) -> Option<Vec<String>> {
     let bare: Vec<String> = specs
         .iter()
         .map(|spec| spec.rsplit_once('@').map_or(spec.clone(), |(pkg, _)| pkg.to_owned()))
@@ -81,23 +81,47 @@ fn wait_plugins_loaded(
         let (status, body) =
             http_get(&format!("{}/api/plugin", server.url), server.password.as_deref())
                 .unwrap_or((0, String::new()));
-        let loaded = serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|value| {
-                value.get("data").and_then(|data| data.as_array()).map(|rows| {
-                    rows.iter()
-                        .filter_map(|row| row.get("id").and_then(serde_json::Value::as_str))
-                        .map(str::to_owned)
-                        .collect::<Vec<String>>()
-                })
+        let loaded = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|value| {
+            value.get("data").and_then(|data| data.as_array()).map(|rows| {
+                rows.iter()
+                    .filter_map(|row| row.get("id").and_then(serde_json::Value::as_str))
+                    .map(str::to_owned)
+                    .collect::<Vec<String>>()
             })
-            .is_some_and(|ids| bare.iter().all(|want| ids.contains(want)));
-        if status == 200 && loaded {
-            return true;
+        });
+        if let Some(ids) = loaded {
+            if status == 200 {
+                let missing: Vec<String> =
+                    bare.iter().filter(|want| !ids.contains(want)).cloned().collect();
+                if missing.is_empty() {
+                    return None;
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    false
+    // The deadline verdict: the specs STILL missing from /api/plugin —
+    // one last poll names exactly those (the full list only when the
+    // table itself is unreachable, so the message never understates).
+    let (status, body) =
+        http_get(&format!("{}/api/plugin", server.url), server.password.as_deref())
+            .unwrap_or((0, String::new()));
+    let loaded = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|value| {
+        value.get("data").and_then(|data| data.as_array()).map(|rows| {
+            rows.iter()
+                .filter_map(|row| row.get("id").and_then(|row| row.as_str()))
+                .map(str::to_owned)
+                .collect::<Vec<String>>()
+        })
+    });
+    if let Some(ids) = loaded {
+        if status == 200 {
+            let missing: Vec<String> =
+                bare.iter().filter(|want| !ids.contains(want)).cloned().collect();
+            return Some(missing);
+        }
+    }
+    Some(bare)
 }
 
 /// The reply wait, gated by ARRIVAL: poll the needle, but stop once
@@ -164,7 +188,20 @@ fn run(tag: &str, only: Option<&str>, writable: bool) -> (bool, u64, Vec<String>
     // would carry the plugin-less request shape and false-hit the
     // plain corpus. Wait on the daemon's plugin table (bounded by
     // the old 8 s padding) instead of sleeping past it.
-    let _plugins_ready = wait_plugins_loaded(&server, &specs, Duration::from_secs(8));
+    // G-891 (rig2): the wait's verdict is ASSERTED — it used to be
+    // discarded (`let _plugins_ready = …`), so a slow machine could
+    // run the plugin-less shape against the plain corpus and PASS.
+    // The message names the tag, the specs still missing from
+    // /api/plugin, and the elapsed time.
+    let plugins_wait_started = Instant::now();
+    let plugins_missing = wait_plugins_loaded(&server, &specs, Duration::from_secs(8));
+    assert!(
+        plugins_missing.is_none(),
+        "G454 {tag}: the plugins never loaded within the 8 s wait — specs still missing from \
+         /api/plugin: {plugins_missing:?} (elapsed {:?}) — the send below would carry the \
+         plugin-less request shape and false-hit the plain corpus",
+        plugins_wait_started.elapsed()
+    );
     // Ordering floor for the load-reply → dispatch settle.
     settle(1);
     let home = rust_tui.screen_text();
