@@ -135,16 +135,24 @@ the budget landed as `drive_with_budget(&url, Duration::from_secs(40),
 explicit-handshake loss trigger — the 60 s figure above was the
 prescription at the time, not the tree's current budget.
 
-### geom160_wide_pair / w13_g_longline_pair / w13_perm_always_pair — booked (three-element entries in the book §2.2#4)
+### geom160_wide_pair / w13_g_longline_pair / w13_perm_always_pair — booked (three-element entries in the book §2.2#4) — all three DISPOSED, see the Disposition below (2026-12-02)
 
 Disposition (stab2, 2026-12-02 — what became of each of the three):
 `w13_perm_always_pair` → G-598, the transcription snapshot race, CLOSED by lane stw13
-(2026-11-29, `1ca1ee61`); `geom160_wide_pair` → G-599, CLOSED by lane hr599 (the
-capture-point items; the home state's footer phases attributed to the rig's root
+(2026-11-29, `1ca1ee61`); `geom160_wide_pair` → G-599, CLOSED by lane stw13 (items (i)+(ii) — the capture
+points and the geom `home`/`home0` captures) and lane hr599 (items (iii)+(iv) — the
+census's remaining sites; the home state's footer phases attributed to the rig's root
 asymmetry and the capture phase); `w13_g_longline_pair` → G-809, CLOSED by lane stab2
 (2026-12-02) on the no-recurrence evidence — 30 four-way replays beside three realchain
 rigs + 20 solo runs, every run `--retries 0`, 50/50 green, zero TRY lines (the one va5
-sighting never recurred). The RL-1 task-exhaustion attribution below held for none of
+sighting never recurred). None of the three is on the book's flake whitelist today
+(stab2 round 3, 2026-12-02, read from the book's line 25): `w13_perm_always_pair`
+was REMOVED 2026-11-29 (its three sightings were G-598's transcription-snapshot
+race — a product defect, not a benign flake; recurrence = regression),
+`geom160_wide_pair` sits on the OBSERVATION watchlist (evidence insufficient,
+retained — its home-state footer phases went to G-599), and `w13_g_longline_pair`
+never entered any list (its single sighting had no G number until G-809 was
+registered). The RL-1 task-exhaustion attribution below held for none of
 the three.
 
 Shapes on disk: `TRY 1 FAIL [3.657s]/[4.617s] geom160_wide_pair`,
