@@ -6464,13 +6464,14 @@ mod rig2_unit_tests {
     /// (DEFAULT `/usr/bin/setpriv`; set only by the g914 prove leg, to a
     /// nonexistent path, to make the spawn failure producible; an
     /// inherited stray value is caught by the leg's own assertions).
-    /// `T9_RIG2C_G918_TREE` — the planted tree the g918 prove child
-    /// removes as uid 65534 (UNSET by default; armed by that leg's
-    /// parent through `EnvGuard`, inherited by the re-exec child, and
-    /// VALIDATED to `/tmp/opencode/t9-rig2c-g918-<digits>` EXACTLY
-    /// before anything is removed — the knob names a path the leg
-    /// deletes as the CURRENT uid, so an inherited value must never
-    /// reach `remove_tree` unchecked).
+    /// `T9_RIG2C_G918_TREE` — the planted tree's ROOT for the g918
+    /// prove child, which removes `<root>/tree` as uid 65534 (UNSET by
+    /// default; armed by that leg's parent through `EnvGuard`, inherited
+    /// by the re-exec child, and VALIDATED to
+    /// `/tmp/opencode/t9-rig2c-g918-<digits>` EXACTLY before anything
+    /// is removed — the tree path is DERIVED from the validated root,
+    /// never taken from the env, so an inherited value naming any other
+    /// path never reaches `remove_tree`).
     ///
     /// G-914 (rig2c) — the BOUNDED wait + output drain for the re-exec
     /// child: a hung child used to block the parent forever (the piped
@@ -7193,18 +7194,21 @@ mod rig2_unit_tests {
     /// inherits).
     #[test]
     fn g918_planted_unremovable_child_is_named() {
-        if let Some(tree) = std::env::var_os("T9_RIG2C_G918_TREE") {
-            // The re-exec child (uid 65534): the planted tree is the
-            // PARENT's (its pid baked into the path).
+        if let Some(root) = std::env::var_os("T9_RIG2C_G918_TREE") {
+            // The re-exec child (uid 65534): the planted ROOT is the
+            // PARENT's (its pid baked into the path); the planted TREE
+            // is `<root>/tree`.
             // F3 (rig2c R2, audit A3): VALIDATE the exact shape BEFORE
             // anything is removed — this knob names a path the leg
-            // `remove_tree`s as the CURRENT uid, and nextest passes the
-            // environment through, so an inherited value must never
-            // reach `remove_tree` unchecked: the path must be
-            // `/tmp/opencode/t9-rig2c-g918-<digits>` EXACTLY (prefix +
-            // a numeric component, nothing after it); anything else is
-            // a panic naming the value, and the leg never removes it.
-            let raw = tree.to_string_lossy().into_owned();
+            // `remove_tree`s under as the CURRENT uid, and nextest
+            // passes the environment through, so an inherited value
+            // must never reach `remove_tree` unchecked: the value must
+            // be `/tmp/opencode/t9-rig2c-g918-<digits>` EXACTLY (prefix
+            // + a numeric component, nothing after it); anything else
+            // is a panic naming the value, and the leg never removes
+            // anything (the tree path is DERIVED from the validated
+            // root, never taken from the env).
+            let raw = root.to_string_lossy().into_owned();
             let prefix = "/tmp/opencode/t9-rig2c-g918-";
             assert!(
                 raw.starts_with(prefix)
@@ -7213,7 +7217,7 @@ mod rig2_unit_tests {
                 "G-918/F3: T9_RIG2C_G918_TREE must be {prefix}<digits> exactly — refusing to \
                  touch the inherited value {raw:?}"
             );
-            let tree = PathBuf::from(tree);
+            let tree = Path::new(&raw).join("tree");
             let locked = tree.join("inner/locked");
             let locked_text = locked.display().to_string();
             let error = remove_tree(&tree)
@@ -7250,7 +7254,10 @@ mod rig2_unit_tests {
             std::os::unix::fs::chown(path, Some(65534), Some(65534))
                 .unwrap_or_else(|e| panic!("G-918: chown {}: {e}", path.display()));
         }
-        let _knob = EnvGuard::arm("T9_RIG2C_G918_TREE", Some(tree.display().to_string().as_str()));
+        // F3: the knob carries the planted ROOT (exactly
+        // `/tmp/opencode/t9-rig2c-g918-<digits>` — the shape the child
+        // validates); the child derives `<root>/tree` from it.
+        let _knob = EnvGuard::arm("T9_RIG2C_G918_TREE", Some(base.display().to_string().as_str()));
         let outcome = std::panic::catch_unwind(|| {
             nonroot_body_or_reexec("g918_planted_unremovable_child_is_named", || {
                 unreachable!("the child takes the env-var branch at the top of this test")
