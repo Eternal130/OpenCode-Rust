@@ -3597,6 +3597,19 @@ fn copy_tree_readonly(source: &Path, target: &Path, writable: bool) {
     if meta.file_type().is_symlink() {
         let dest = std::fs::read_link(source)
             .unwrap_or_else(|e| panic!("read link {}: {e}", source.display()));
+        // F5 (rig2c R2, audit A7): CONTAINMENT — an ABSOLUTE link in a
+        // payload stamp would land in the sandbox pointing OUTSIDE it
+        // (the sandbox's whole point is that nothing resolves past its
+        // root); refuse it AT STAGING with a named panic. The registry's
+        // 16 `.bin` links are RELATIVE and stage exactly as before.
+        if dest.is_absolute() {
+            panic!(
+                "G-917/F5: refusing to stage the ABSOLUTE link {} -> {} — a staged link must \
+                 resolve INSIDE the staged tree (relative targets only)",
+                source.display(),
+                dest.display()
+            );
+        }
         std::os::unix::fs::symlink(&dest, target).unwrap_or_else(|e| {
             panic!("stage link {} -> {}: {e}", target.display(), dest.display())
         });
@@ -6442,11 +6455,39 @@ mod rig2_unit_tests {
     /// the wait is BOUNDED (240 s — the slowest wrapped leg runs in
     /// ~60 s), and the parent sweeps the child's `t9w1-<child-pid>-*`
     /// roots after the wait.
+    ///
+    /// F3 (rig2c R2, audit A3) — the TWO knobs this mechanism's legs
+    /// read, documented here and deliberately NOT in `rig_knobs()` (that
+    /// census has a registered owner, G-826's family; adding keys would
+    /// change every export's metadata bytes):
+    /// `T9_NONROOT_SETPRIV` — the setpriv binary the re-exec spawns
+    /// (DEFAULT `/usr/bin/setpriv`; set only by the g914 prove leg, to a
+    /// nonexistent path, to make the spawn failure producible; an
+    /// inherited stray value is caught by the leg's own assertions).
+    /// `T9_RIG2C_G918_TREE` — the planted tree the g918 prove child
+    /// removes as uid 65534 (UNSET by default; armed by that leg's
+    /// parent through `EnvGuard`, inherited by the re-exec child, and
+    /// VALIDATED to `/tmp/opencode/t9-rig2c-g918-<digits>` EXACTLY
+    /// before anything is removed — the knob names a path the leg
+    /// deletes as the CURRENT uid, so an inherited value must never
+    /// reach `remove_tree` unchecked).
+    ///
     /// G-914 (rig2c) — the BOUNDED wait + output drain for the re-exec
     /// child: a hung child used to block the parent forever (the piped
     /// `wait_with_output` never EOFs). On expiry (240 s — the slowest
     /// wrapped leg runs in ~60 s) the child is killed through our own
     /// handle and the red carries everything collected so far.
+    /// F4 (rig2c R2, audit A4): the BOUND is real on BOTH ends now —
+    /// the old code joined the drain threads WITHOUT a limit after the
+    /// kill, so a surviving GRANDCHILD holding the piped write ends (the
+    /// exact hung case) kept the join blocked forever and defeated the
+    /// 240 s bound; and a `try_wait` `Err` panicked WITHOUT killing the
+    /// child. The drain now streams through channels and every
+    /// collection is BOUNDED (a few seconds — what arrived by then is
+    /// what the red carries; the EOF marker returns immediately), and
+    /// every panic path kills + reaps the child FIRST. The drain threads
+    /// are never joined on the timeout path (a grandchild holding the
+    /// pipe keeps one alive; it dies with this process).
     fn nonroot_wait_child(
         mut child: std::process::Child,
         name: &str,
@@ -6455,44 +6496,85 @@ mod rig2_unit_tests {
         let stdout_pipe = child.stdout.take().expect("the child stdout pipe");
         let stderr_pipe = child.stderr.take().expect("the child stderr pipe");
         use std::io::Read;
-        fn drain<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
+        use std::sync::mpsc::Receiver;
+        /// Stream the pipe in chunks; the channel carries each chunk and
+        /// a final `None` EOF marker (all write ends closed). A detached
+        /// thread: on the timeout path a grandchild may hold the write
+        /// end open forever, so the thread is never joined there.
+        fn drain<R: Read + Send + 'static>(mut pipe: R) -> Receiver<Option<Vec<u8>>> {
+            let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
-                buf
-            })
+                let mut buf = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut buf) {
+                        Ok(0) | Err(_) => {
+                            let _ = tx.send(None);
+                            break;
+                        }
+                        Ok(read) => {
+                            if tx.send(Some(buf[..read].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            rx
         }
-        let out_handle = drain(stdout_pipe);
-        let err_handle = drain(stderr_pipe);
+        /// Collect the drained bytes with a BOUND: `None` (EOF) returns
+        /// immediately with everything; a timeout (the grandchild case)
+        /// takes what arrived within the bound. A few seconds is far
+        /// beyond anything a wrapped leg writes after its child is
+        /// reaped.
+        fn collect_bounded(rx: &Receiver<Option<Vec<u8>>>) -> String {
+            let mut bytes = Vec::new();
+            // EOF (`None`), a timeout and a disconnect all end the
+            // collection — what arrived by then is what the red carries.
+            while let Ok(Some(chunk)) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                bytes.extend_from_slice(&chunk);
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        let out_rx = drain(stdout_pipe);
+        let err_rx = drain(stderr_pipe);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     if std::time::Instant::now() > deadline {
+                        // F4: kill + reap BEFORE any panic on this path,
+                        // and collect the output with a BOUND — the plain
+                        // `join()` below would block forever on a
+                        // grandchild holding the piped write ends.
                         let _ = child.kill();
-                        let _reaped = child.wait().expect("reap the killed re-exec child");
-                        let stdout =
-                            String::from_utf8_lossy(&out_handle.join().unwrap_or_default())
-                                .into_owned();
-                        let stderr =
-                            String::from_utf8_lossy(&err_handle.join().unwrap_or_default())
-                                .into_owned();
+                        let reaped = child.wait().expect("reap the killed re-exec child");
+                        let stdout = collect_bounded(&out_rx);
+                        let stderr = collect_bounded(&err_rx);
                         // the killed child's roots are swept before the red
                         sweep_sandboxes_for(pid);
                         panic!(
                             "G-914: the re-exec child of {name} (pid {pid}) did not finish \
-                             within 240 s — killed through our own handle\n--- child stdout \
-                             ---\n{stdout}\n--- child stderr ---\n{stderr}"
+                             within 240 s — killed through our own handle (reaped {reaped:?})\n\
+                             --- child stdout ---\n{stdout}\n--- child stderr ---\n{stderr}"
                         );
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                Err(error) => panic!("G-914: try_wait on the re-exec child {pid}: {error}"),
+                Err(error) => {
+                    // F4: kill + reap BEFORE the panic — a `try_wait` error
+                    // must not leave the child running.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("G-914: try_wait on the re-exec child {pid}: {error}");
+                }
             }
         };
-        let stdout = String::from_utf8_lossy(&out_handle.join().unwrap_or_default()).into_owned();
-        let stderr = String::from_utf8_lossy(&err_handle.join().unwrap_or_default()).into_owned();
+        // The child exited: the pipes EOF when every write end closes. A
+        // grandchild that inherited one still holds it open — the bounded
+        // collect takes what arrived instead of blocking forever.
+        let stdout = collect_bounded(&out_rx);
+        let stderr = collect_bounded(&err_rx);
         (status, stdout, stderr)
     }
 
@@ -6628,15 +6710,25 @@ mod rig2_unit_tests {
             // failure now PRINTS the path, the owner's uid and the errno
             // (the chained error carries the first child's path too).
             if let Err(error) = remove_tree(&root) {
-                use std::os::unix::fs::MetadataExt;
-                let owner = std::fs::symlink_metadata(&root)
-                    .map(|meta| meta.uid().to_string())
-                    .unwrap_or_else(|meta_error| format!("unknown ({meta_error})"));
-                eprintln!(
-                    "[G-918] pre-clean of {} failed (owner uid {owner}): {error} — a leftover \
-                     from a run under another uid",
-                    root.display()
-                );
+                // F1 (rig2c R2, audit A1): a MISSING leftover is SILENCE —
+                // `remove_tree` returns `NotFound` for a path that does not
+                // exist (the clean-run case: every copy of every gate), and
+                // the old code treated ANY `Err` as a leftover, printing
+                // "[G-918] pre-clean … failed (owner uid unknown (No such
+                // file or directory …))" on EVERY clean run. The print stays
+                // for a REAL failure (an EPERM/EACCES leftover a prior run
+                // under another uid left behind).
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    use std::os::unix::fs::MetadataExt;
+                    let owner = std::fs::symlink_metadata(&root)
+                        .map(|meta| meta.uid().to_string())
+                        .unwrap_or_else(|meta_error| format!("unknown ({meta_error})"));
+                    eprintln!(
+                        "[G-918] pre-clean of {} failed (owner uid {owner}): {error} — a \
+                         leftover from a run under another uid",
+                        root.display()
+                    );
+                }
             }
             std::fs::create_dir_all(root.join("src/sub")).expect("source tree");
             std::fs::write(root.join("src/a.txt"), "a").expect("file");
@@ -6740,14 +6832,27 @@ mod rig2_unit_tests {
     }
 
     /// G-904 — every dir 0555, every file 0444, under `root` (the
-    /// staged read-only tree; `copy_tree_readonly` follows symlinks, so
-    /// the staged tree itself carries none).
+    /// staged read-only tree). F5 (rig2c R2, audit A7): the walker is
+    /// LINK-SAFE — `symlink_metadata` (lstat), never `metadata`: since
+    /// G-917 `copy_tree_readonly` stages a link AS A LINK, a staged tree
+    /// can carry links (the payload registry's 16 relative `.bin` links,
+    /// a synthetic relative link) and even a DANGLING one; a link is
+    /// neither a dir nor a file to check — it is recognized AS a link and
+    /// NOT followed (the old walker stat'ed and read the TARGET, and a
+    /// dangling link panicked "G-904: stat"). Staged links are relative
+    /// by construction: `copy_tree_readonly` refuses an absolute target
+    /// at staging time.
     fn g904_assert_readonly_tree(root: &Path) {
         use std::os::unix::fs::PermissionsExt;
         let mut stack = vec![root.to_path_buf()];
         while let Some(path) = stack.pop() {
-            let meta = std::fs::metadata(&path)
+            let meta = std::fs::symlink_metadata(&path)
                 .unwrap_or_else(|e| panic!("G-904: stat {}: {e}", path.display()));
+            if meta.file_type().is_symlink() {
+                // A link is a link — not followed; a dangling link passes
+                // here exactly like a live one.
+                continue;
+            }
             if meta.is_dir() {
                 assert_eq!(
                     meta.permissions().mode() & 0o777,
@@ -6892,9 +6997,18 @@ mod rig2_unit_tests {
     /// G-914 PROVE — the child's forced panic body (a separate fn so the
     /// re-exec child can run it through the helper WITHOUT a catch: the
     /// child's own libtest result — `1 failed` — is exactly what the
-    /// parent classifies on).
+    /// parent classifies on). F2 (rig2c R2, audit A5): the sandbox tag
+    /// carries the PARENT'S pid (read from the knob the parent arms
+    /// before the spawn) — the parent's pre-clean and leak assertion
+    /// match THIS copy's exact tag shape only, never the global
+    /// `-g914p` substring (under nextest's threads a sibling copy in
+    /// another binary had its child's root on disk for the few tens of
+    /// ms between `sandbox(...)` and the panic, and the substring could
+    /// report another copy's root as "leaked" or pre-clean it mid-flight
+    /// — the G-823 ambient-race class).
     fn g914_forced_child_panic() {
-        let _sb = sandbox("g914p", 0);
+        let tag = std::env::var("T9_RIG2C_G914_TAG").unwrap_or_else(|_| "g914p-unparented".into());
+        let _sb = sandbox(&tag, 0);
         panic!(
             "G-914 FORCED CHILD PANIC: the parent's red must quote THIS line, never the \
              hard-coded chmod diagnosis"
@@ -6921,13 +7035,34 @@ mod rig2_unit_tests {
             );
             return;
         }
-        // Pre-clean any stale root a prior (unfixed-tree) run of this leg
-        // leaked: the leak assertion below must see only THIS run's
-        // child roots. Best-effort (a foreign-uid leftover is reported,
-        // not fatal — the parent runs as root and clears).
+        // F2 (rig2c R2, audit A5): a PER-PARENT tag. The child names its
+        // sandbox `t9w1-<child-pid>-g914p<parent-pid>000` (the tag knob
+        // below, inherited by the re-exec child); every match below is
+        // THIS copy's EXACT name shape — `t9w1-<digits>-g914p<parent-
+        // pid>000`, all digits, nothing else — never the global
+        // `-g914p` substring: two concurrent parents carry different
+        // pids in the tag, so neither can see, pre-clean or report the
+        // other's roots (the old substring was a G-823-class ambient
+        // race: a sibling copy's root on disk for the few tens of ms
+        // between its `sandbox(...)` and its panic read as "leaked"
+        // here, or was deleted mid-flight by the pre-clean).
+        let pid = std::process::id();
+        let tag = format!("g914p{pid}");
+        let _tag_knob = EnvGuard::arm("T9_RIG2C_G914_TAG", Some(&tag));
+        let owns_tag = |name: &str| -> bool {
+            let Some(rest) = name.strip_prefix("t9w1-") else { return false };
+            let Some((child_pid, tag_part)) = rest.split_once('-') else { return false };
+            !child_pid.is_empty()
+                && child_pid.bytes().all(|byte| byte.is_ascii_digit())
+                && tag_part == format!("g914p{pid}000")
+        };
+        // Pre-clean any root THIS copy's tag left behind (best-effort; a
+        // foreign-uid leftover is reported, not fatal — the parent runs
+        // as root and clears). A sibling copy's root carries the
+        // sibling's pid in the tag and is NOT ours to touch.
         if let Ok(entries) = std::fs::read_dir("/tmp/opencode") {
             for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().contains("-g914p") {
+                if owns_tag(&entry.file_name().to_string_lossy()) {
                     if let Err(error) = remove_tree(&entry.path()) {
                         eprintln!(
                             "[G-914] pre-clean of {} failed: {error}",
@@ -6955,14 +7090,16 @@ mod rig2_unit_tests {
             "G-914: the hard-coded chmod-order diagnosis must be gone — got: {text}"
         );
         assert!(!home.exists(), "G-914: the HOME fixture survived the red: {}", home.display());
-        // The red child's sandbox root (`t9w1-<child-pid>-g914p*`): the tag
-        // is this leg's alone — nothing may carry it after the red (a
-        // nobody-owned root no parent sweep used to clear).
+        // The red child's sandbox root (`t9w1-<child-pid>-g914p<parent-
+        // pid>000`): THIS copy's tag shape alone — nothing may carry it
+        // after the red (a nobody-owned root no parent sweep used to
+        // clear). A sibling copy's root (its own parent pid in the tag)
+        // is not ours to judge.
         let leaked: Vec<String> = std::fs::read_dir("/tmp/opencode")
             .map(|entries| {
                 entries
                     .flatten()
-                    .filter(|entry| entry.file_name().to_string_lossy().contains("-g914p"))
+                    .filter(|entry| owns_tag(&entry.file_name().to_string_lossy()))
                     .map(|entry| entry.file_name().to_string_lossy().into_owned())
                     .collect()
             })
@@ -7059,6 +7196,23 @@ mod rig2_unit_tests {
         if let Some(tree) = std::env::var_os("T9_RIG2C_G918_TREE") {
             // The re-exec child (uid 65534): the planted tree is the
             // PARENT's (its pid baked into the path).
+            // F3 (rig2c R2, audit A3): VALIDATE the exact shape BEFORE
+            // anything is removed — this knob names a path the leg
+            // `remove_tree`s as the CURRENT uid, and nextest passes the
+            // environment through, so an inherited value must never
+            // reach `remove_tree` unchecked: the path must be
+            // `/tmp/opencode/t9-rig2c-g918-<digits>` EXACTLY (prefix +
+            // a numeric component, nothing after it); anything else is
+            // a panic naming the value, and the leg never removes it.
+            let raw = tree.to_string_lossy().into_owned();
+            let prefix = "/tmp/opencode/t9-rig2c-g918-";
+            assert!(
+                raw.starts_with(prefix)
+                    && raw.len() > prefix.len()
+                    && raw[prefix.len()..].bytes().all(|byte| byte.is_ascii_digit()),
+                "G-918/F3: T9_RIG2C_G918_TREE must be {prefix}<digits> exactly — refusing to \
+                 touch the inherited value {raw:?}"
+            );
             let tree = PathBuf::from(tree);
             let locked = tree.join("inner/locked");
             let locked_text = locked.display().to_string();
@@ -7106,6 +7260,68 @@ mod rig2_unit_tests {
             outcome.is_ok(),
             "G-918: the child's chained-error assertion failed: {}",
             panic_text(&outcome.unwrap_err())
+        );
+    }
+
+    /// G-917/F5 PROVE (R2, audit A7) — the read-only WALKER is link-safe:
+    /// the old `g904_assert_readonly_tree` doc claimed the staged tree
+    /// "carries none" links (false since G-917: `copy_tree_readonly`
+    /// stages a link AS A LINK), and the walker itself `metadata`'d and
+    /// `read_dir`'d a staged link's TARGET — a DANGLING link panicked
+    /// "G-904: stat". RED on the unfixed tree (the dangling link's stat
+    /// panics); green after: a staged tree carrying a relative DIRECTORY
+    /// link, a relative FILE link and a DANGLING link passes the walker
+    /// (every dir 0555, every file 0444, a link recognized AS a link and
+    /// never followed — a dangling link the same as a live one).
+    #[test]
+    fn g917_staged_links_pass_the_readonly_walker() {
+        let base =
+            Path::new("/tmp/opencode").join(format!("t9-rig2c-g917w-{}", std::process::id()));
+        let _sweep = Sweep(base.clone());
+        let src = base.join("src");
+        std::fs::create_dir_all(src.join("real")).expect("the src dir");
+        std::fs::write(src.join("real/file.txt"), b"x").expect("the src file");
+        std::os::unix::fs::symlink(Path::new("real"), src.join("dir-link")).expect("the dir link");
+        std::os::unix::fs::symlink(Path::new("real/file.txt"), src.join("file-link"))
+            .expect("the file link");
+        std::os::unix::fs::symlink(Path::new("nowhere"), src.join("dangling"))
+            .expect("the dangling link");
+        let staged = base.join("staged");
+        copy_tree_readonly(&src, &staged, false);
+        g904_assert_readonly_tree(&staged);
+    }
+
+    /// G-917/F5 PROVE (R2, audit A7) — CONTAINMENT at staging: an
+    /// ABSOLUTE link in a payload stamp would land in the sandbox
+    /// pointing OUTSIDE it; the staging must refuse it with a panic
+    /// NAMING the target (the registry's 16 `.bin` links are relative
+    /// and stage as before). RED on the unfixed tree (the absolute link
+    /// stages silently, so the `expect_err` fires); green after.
+    #[test]
+    fn g917_absolute_link_target_refused_at_staging() {
+        let base =
+            Path::new("/tmp/opencode").join(format!("t9-rig2c-g917a-{}", std::process::id()));
+        let _sweep = Sweep(base.clone());
+        let src = base.join("src");
+        std::fs::create_dir_all(&src).expect("the src dir");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).expect("the outside dir");
+        let absolute = outside.canonicalize().expect("the absolute target");
+        std::os::unix::fs::symlink(&absolute, src.join("escape")).expect("the absolute link");
+        let staged = base.join("staged");
+        let outcome = std::panic::catch_unwind(|| copy_tree_readonly(&src, &staged, false));
+        let text =
+            panic_text(&outcome.expect_err(
+                "G-917/F5: staging an ABSOLUTE link must be refused — it staged silently",
+            ));
+        assert!(
+            text.contains(&absolute.display().to_string()),
+            "G-917/F5: the refusal must NAME the absolute target ({}): {text}",
+            absolute.display()
+        );
+        assert!(
+            std::fs::symlink_metadata(staged.join("escape")).is_err(),
+            "G-917/F5: the refused link itself must not be staged"
         );
     }
 
