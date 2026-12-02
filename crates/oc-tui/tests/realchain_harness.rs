@@ -488,13 +488,7 @@ fn pin_digest_memo() -> &'static std::sync::Mutex<PinDigestMemo> {
 /// is unreadable — an identity the memo cannot key on).
 fn pin_identity(path: &Path, meta: &std::fs::Metadata) -> Option<PinIdentity> {
     use std::os::unix::fs::MetadataExt;
-    Some((
-        path.to_path_buf(),
-        meta.dev(),
-        meta.ino(),
-        meta.len(),
-        meta.modified().ok()?,
-    ))
+    Some((path.to_path_buf(), meta.dev(), meta.ino(), meta.len(), meta.modified().ok()?))
 }
 
 /// G-921 (pin2) — remember a digest for a file's CURRENT identity: the
@@ -507,10 +501,7 @@ fn pin_identity(path: &Path, meta: &std::fs::Metadata) -> Option<PinIdentity> {
 fn remember_pinned_digest(path: &Path, digest: &str) {
     if let Ok(meta) = std::fs::metadata(path) {
         if let Some(identity) = pin_identity(path, &meta) {
-            pin_digest_memo()
-                .lock()
-                .expect("pin digest memo")
-                .insert(identity, digest.to_owned());
+            pin_digest_memo().lock().expect("pin digest memo").insert(identity, digest.to_owned());
         }
     }
 }
@@ -3071,12 +3062,7 @@ fn stage_flock(dir: &Path) -> File {
     let file = File::create(&path)
         .unwrap_or_else(|e| panic!("G-915: open the stage lock {}: {e}", path.display()));
     unsafe {
-        assert_eq!(
-            libc::flock(file.as_raw_fd(), libc::LOCK_EX),
-            0,
-            "flock {}",
-            path.display()
-        );
+        assert_eq!(libc::flock(file.as_raw_fd(), libc::LOCK_EX), 0, "flock {}", path.display());
     }
     file
 }
@@ -3126,17 +3112,13 @@ fn stage_verify_and_record(file: &Path, sidecar: &Path, record_locked: bool) {
             sha256_hex(&bytes)
         );
     }
-    let digest = pinned_file_digest(file).unwrap_or_else(|| {
-        panic!("G-825: hash the staged catalog {}: unreadable", file.display())
-    });
+    let digest = pinned_file_digest(file)
+        .unwrap_or_else(|| panic!("G-825: hash the staged catalog {}: unreadable", file.display()));
     let text = format!("{digest}\n");
     if record_locked {
         record_sidecar_atomic(sidecar, &text);
     } else {
-        let dir = sidecar
-            .parent()
-            .expect("the sidecar's pin dir")
-            .to_path_buf();
+        let dir = sidecar.parent().expect("the sidecar's pin dir").to_path_buf();
         let _guard = stage_flock(&dir);
         record_sidecar_atomic(sidecar, &text);
     }
@@ -7621,7 +7603,8 @@ mod pin2_unit_tests {
     /// its matching sidecar, both fresh — hermetic (the stage judges the
     /// pin fresh, no fetch).
     fn pin2_fixture(tag: &str, body: &[u8]) -> (PathBuf, Sweep) {
-        let pin_dir = Path::new("/tmp/opencode").join(format!("t9-pin2{tag}-{}", std::process::id()));
+        let pin_dir =
+            Path::new("/tmp/opencode").join(format!("t9-pin2{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&pin_dir);
         std::fs::create_dir_all(&pin_dir).expect("pin dir");
         let file = pin_dir.join("api.json");
@@ -7652,6 +7635,96 @@ mod pin2_unit_tests {
     /// stage a little past it so the writes cover the whole read window.
     const STRESS_MS: u64 = 1500;
 
+    /// G-915 — one stager child's report: its pid, the (iterations,
+    /// panics) counts from its result file, and whether it exited
+    /// cleanly inside the wait bound.
+    struct StagerChild {
+        pid: u32,
+        counts: Option<(u32, u32)>,
+        clean: bool,
+    }
+
+    /// G-915 — the re-exec child's body: stage in a tight loop against
+    /// the inherited pin dir until the deadline, then report the
+    /// iteration and panic counts in a result file (the parent asserts
+    /// the body ran — a stale derived name matches ZERO tests, exits 0
+    /// and writes NO file: the G-913 lesson).
+    fn g915_stress_child_body() {
+        let pin_dir =
+            PathBuf::from(std::env::var("T9_MODELS_PIN_DIR").expect("the stress child's pin dir"));
+        let deadline = Instant::now() + Duration::from_millis(STRESS_MS + 500);
+        let mut iterations = 0u32;
+        let mut panics = 0u32;
+        while Instant::now() < deadline {
+            if std::panic::catch_unwind(stage_models_catalog).is_ok() {
+                iterations += 1;
+            } else {
+                panics += 1;
+            }
+        }
+        std::fs::write(
+            pin_dir.join(format!("stress-child-{}.done", std::process::id())),
+            format!("{iterations} {panics}"),
+        )
+        .expect("the stress child's result file");
+    }
+
+    /// G-915 — spawn the stager children: this binary re-executed with
+    /// `--exact` on the derived libtest name (the nonroot mechanism's
+    /// derivation — the harness is #[path]-included under a different
+    /// module path by every realchain binary, so the name is derived,
+    /// not hand-written). Output nulled (each stage call logs a pin
+    /// line; the body's proof is the RESULT FILE, not the banners), and
+    /// PR_SET_PDEATHSIG so a killed parent takes the children down (the
+    /// lane-hygiene rule — no orphaned re-exec children).
+    fn g915_spawn_stagers(exe: &Path, derived: &str, count: usize) -> Vec<Child> {
+        let mut children = Vec::new();
+        for _ in 0..count {
+            let mut cmd = Command::new(exe);
+            cmd.arg("--exact")
+                .arg(derived)
+                .env(STRESS_MARKER, "1")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            arm_pdeathsig(&mut cmd);
+            children.push(cmd.spawn().expect("spawn the stress stager child"));
+        }
+        children
+    }
+
+    /// G-915 — wait the stager children out: a BOUNDED wait (60 s — the
+    /// body runs ~2 s), the kill through OUR OWN handle on expiry, the
+    /// re-read of each child's result file.
+    fn g915_wait_stagers(children: Vec<Child>, pin_dir: &Path) -> Vec<StagerChild> {
+        let mut results = Vec::new();
+        for mut child in children {
+            let pid = child.id();
+            let limit = Instant::now() + Duration::from_secs(60);
+            let mut timed_out = false;
+            let status = loop {
+                if let Some(exit) = child.try_wait().expect("try_wait the stress stager child") {
+                    break exit;
+                }
+                if Instant::now() >= limit {
+                    let _ = child.kill();
+                    timed_out = true;
+                    break child.wait().expect("reap the killed stress stager child");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let counts = std::fs::read_to_string(pin_dir.join(format!("stress-child-{pid}.done")))
+                .ok()
+                .and_then(|text| {
+                    let mut parts = text.split_whitespace();
+                    let iterations = parts.next()?.parse::<u32>().ok()?;
+                    let panics = parts.next()?.parse::<u32>().ok()?;
+                    Some((iterations, panics))
+                });
+            results.push(StagerChild { pid, counts, clean: status.success() && !timed_out });
+        }
+        results
+    }
+
     /// G-915 — the stress leg: 16 reader THREADS looping
     /// `verify_catalog_digest` while N=4 stager PROCESSES (re-exec
     /// children of this binary, their output nulled) plus 2 in-parent
@@ -7667,29 +7740,7 @@ mod pin2_unit_tests {
     #[test]
     fn g915_stage_sidecar_write_is_atomic_under_concurrent_stagers() {
         if std::env::var_os(STRESS_MARKER).is_some() {
-            // The re-exec child: stage in a tight loop against the
-            // inherited pin dir until the deadline, then report the
-            // iteration and panic counts in a result file (the parent
-            // asserts the body ran — a stale derived name matches ZERO
-            // tests, exits 0 and writes NO file: the G-913 lesson).
-            let pin_dir = PathBuf::from(
-                std::env::var("T9_MODELS_PIN_DIR").expect("the stress child's pin dir"),
-            );
-            let deadline = Instant::now() + Duration::from_millis(STRESS_MS + 500);
-            let mut iterations = 0u32;
-            let mut panics = 0u32;
-            while Instant::now() < deadline {
-                if std::panic::catch_unwind(stage_models_catalog).is_ok() {
-                    iterations += 1;
-                } else {
-                    panics += 1;
-                }
-            }
-            std::fs::write(
-                pin_dir.join(format!("stress-child-{}.done", std::process::id())),
-                format!("{iterations} {panics}"),
-            )
-            .expect("the stress child's result file");
+            g915_stress_child_body();
             return;
         }
         // The parent orchestration.
@@ -7698,31 +7749,12 @@ mod pin2_unit_tests {
         let sidecar = file.with_extension("json.sha256");
         let _pin = EnvGuard::arm("T9_MODELS_PIN_DIR", Some(pin_dir.to_str().unwrap()));
         let _proxy = EnvGuard::arm("https_proxy", Some("http://127.0.0.1:1"));
-        // The stager children: this binary re-executed with --exact on
-        // the derived libtest name (the nonroot mechanism's derivation —
-        // the harness is #[path]-included under a different module path
-        // by every realchain binary, so the name is derived, not
-        // hand-written). Output nulled (each stage call logs a pin line;
-        // the body's proof is the RESULT FILE, not the banners).
         let module = module_path!();
         let module = module.split_once("::").map_or(module, |(_, rest)| rest);
-        let derived = format!(
-            "{module}::g915_stage_sidecar_write_is_atomic_under_concurrent_stagers"
-        );
+        let derived =
+            format!("{module}::g915_stage_sidecar_write_is_atomic_under_concurrent_stagers");
         let exe = std::env::current_exe().expect("the test binary path");
-        let mut children = Vec::new();
-        for _ in 0..4 {
-            let mut cmd = Command::new(&exe);
-            cmd.arg("--exact")
-                .arg(&derived)
-                .env(STRESS_MARKER, "1")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            // A killed parent takes the children down (the lane-hygiene
-            // rule — no orphaned re-exec children).
-            arm_pdeathsig(&mut cmd);
-            children.push(cmd.spawn().expect("spawn the stress stager child"));
-        }
+        let children = g915_spawn_stagers(&exe, &derived, 4);
         // 16 reader threads + 2 in-parent stager threads.
         let refusals: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let reads = Arc::new(Mutex::new(0u64));
@@ -7755,36 +7787,7 @@ mod pin2_unit_tests {
         for handle in handles {
             handle.join().expect("the stress thread");
         }
-        // The children: a BOUNDED wait (60 s — the body runs ~2 s), the
-        // kill through OUR OWN handle on expiry, the result files read.
-        let mut child_results: Vec<(u32, Option<(u32, u32)>, bool)> = Vec::new();
-        for mut child in children {
-            let pid = child.id();
-            let limit = Instant::now() + Duration::from_secs(60);
-            let mut timed_out = false;
-            let status = loop {
-                if let Some(exit) = child.try_wait().expect("try_wait the stress stager child") {
-                    break exit;
-                }
-                if Instant::now() >= limit {
-                    let _ = child.kill();
-                    timed_out = true;
-                    break child.wait().expect("reap the killed stress stager child");
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            };
-            let counts = std::fs::read_to_string(
-                pin_dir.join(format!("stress-child-{pid}.done")),
-            )
-            .ok()
-            .and_then(|text| {
-                let mut parts = text.split_whitespace();
-                let iterations = parts.next()?.parse::<u32>().ok()?;
-                let panics = parts.next()?.parse::<u32>().ok()?;
-                Some((iterations, panics))
-            });
-            child_results.push((pid, counts, status.success() && !timed_out));
-        }
+        let child_results = g915_wait_stagers(children, &pin_dir);
         // The verdict.
         let total_reads = *reads.lock().expect("the read count");
         assert!(
@@ -7797,29 +7800,37 @@ mod pin2_unit_tests {
             refusals.is_empty(),
             "G-915: a HEALTHY pin was refused under concurrent staging — {} refusal(s) in \
              {total_reads} verify calls; the first: {:?} (the stab2 four-way shape: a reader \
-             landed in the sidecar's truncate-then-write window); stagers: {child_results:?}",
+             landed in the sidecar's truncate-then-write window); stagers: {:?}",
             refusals.len(),
-            refusals.first()
+            refusals.first(),
+            child_results
+                .iter()
+                .map(|child| (child.pid, child.counts, child.clean))
+                .collect::<Vec<_>>()
         );
-        for (pid, counts, clean) in &child_results {
-            let Some((iterations, panics)) = counts else {
+        for child in &child_results {
+            let Some((iterations, panics)) = child.counts else {
                 panic!(
-                    "G-915: the stress stager child {pid} never ran its body (no result file; \
-                     clean exit {clean}) — the derived libtest name is stale"
+                    "G-915: the stress stager child {} never ran its body (no result file; \
+                     clean exit {}) — the derived libtest name is stale",
+                    child.pid, child.clean
                 );
             };
             assert!(
-                *iterations >= 1,
-                "G-915: the stress stager child {pid} staged zero times"
+                iterations >= 1,
+                "G-915: the stress stager child {} staged zero times",
+                child.pid
             );
             assert_eq!(
-                *panics, 0,
-                "G-915: the stress stager child {pid} panicked {panics} time(s) staging a \
-                 HEALTHY pin"
+                panics, 0,
+                "G-915: the stress stager child {} panicked {panics} time(s) staging a HEALTHY \
+                 pin",
+                child.pid
             );
             assert!(
-                *clean,
-                "G-915: the stress stager child {pid} did not exit cleanly"
+                child.clean,
+                "G-915: the stress stager child {} did not exit cleanly",
+                child.pid
             );
         }
     }
@@ -7843,10 +7854,7 @@ mod pin2_unit_tests {
             .modified()
             .expect("the sidecar's mtime");
         std::thread::sleep(Duration::from_millis(40));
-        assert!(
-            stage_models_catalog().is_some(),
-            "the unchanged body stages again"
-        );
+        assert!(stage_models_catalog().is_some(), "the unchanged body stages again");
         let second = std::fs::metadata(&sidecar)
             .expect("the sidecar")
             .modified()
@@ -7878,9 +7886,8 @@ mod pin2_unit_tests {
         );
         // The swap: the SIDECAR's text replaced — the body file untouched.
         std::fs::write(&sidecar, format!("{}\n", "0".repeat(64))).expect("swap the sidecar");
-        let message = verify_catalog_digest(&file, &sidecar).expect_err(
-            "G-916: a swapped sidecar must be refused against the UNCHANGED body",
-        );
+        let message = verify_catalog_digest(&file, &sidecar)
+            .expect_err("G-916: a swapped sidecar must be refused against the UNCHANGED body");
         assert!(
             message.contains("does not match its sidecar digest"),
             "G-916: the refusal must name the mismatch — {message}"
@@ -7918,7 +7925,7 @@ mod pin2_unit_tests {
         // swapped in by rename — a NEW inode, the fetch's own
         // os.replace shape — with the mtime restored exactly.
         let swapped = pin_dir.join("api.json.swapped");
-        std::fs::write(&swapped, &stress_body('n')).expect("write the swapped body");
+        std::fs::write(&swapped, stress_body('n')).expect("write the swapped body");
         assert_eq!(
             std::fs::metadata(&swapped).expect("the swapped body").len(),
             std::fs::metadata(&file).expect("the original body").len(),
