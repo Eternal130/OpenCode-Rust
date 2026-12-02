@@ -6793,8 +6793,11 @@ mod rig2_unit_tests {
 
     // -- rig2c — the PROVE-FIRST legs (G-913, G-914, G-917, G-918) --------
 
-    /// The caught panic's message (the legs below assert on it).
-    fn panic_text(error: &(dyn std::any::Any + Send)) -> String {
+    /// The caught panic's message (the legs below assert on it). The
+    /// argument is `&Box<dyn Any + Send>` — the method-call auto-deref
+    /// reaches the payload (a plain `&(dyn Any)` reference would point at
+    /// the BOX, and every downcast would miss).
+    fn panic_text(error: &Box<dyn std::any::Any + Send>) -> String {
         if let Some(text) = error.downcast_ref::<&str>() {
             (*text).to_owned()
         } else if let Some(text) = error.downcast_ref::<String>() {
