@@ -12,8 +12,9 @@
 //! and make NO rust-side content assertions (rig health + ref-side
 //! sanity only); judgment belongs to the controller's adjudication
 //! registry. The fixture plugins are self-contained `.js` (no bare
-//! imports beyond `@opentui/solid` — the ref resolves it through its
-//! runtime-plugin-support, the port through the host's shims).
+//! imports beyond `@opentui/solid` — the ref resolves it through the
+//! checkout's own pinned package via the G-896 link with auto-install
+//! off, the port through the host's shims).
 //!
 //! The fixture shape: `package.json` with `main: "server.js"` +
 //! `exports["./tui"]` — the port resolves the server entry (a no-op
@@ -28,8 +29,8 @@ mod realchain_harness;
 
 use realchain_harness::{
     capture_settled, default_pace, dump_grid, export_grid_diff, lane_lock, normalize_grid,
-    ref_lane_skip_reason, ref_service_stop, ref_stage, ref_tui_spawn, sandbox, service_start,
-    service_stop, Gateway, LaneGuard, RefStage, Sandbox, TuiProcess, WORDMARK,
+    ref_lane_skip_reason, ref_root, ref_service_stop, ref_stage, ref_tui_spawn, sandbox,
+    service_start, service_stop, Gateway, LaneGuard, RefStage, Sandbox, TuiProcess, WORDMARK,
 };
 use std::time::Duration;
 
@@ -164,6 +165,51 @@ export function insert(parent, child) {
     .expect("shim index.js");
 }
 
+/// G-896 (rig2c) — the REFERENCE side's DETERMINISTIC resolution of the
+/// fixture's `@opentui/solid` import: a LINK to the reference checkout's
+/// own pinned package (`packages/tui/node_modules/@opentui/solid` — the
+/// very tree the staged preload and `ref_stage`'s version contract run
+/// against). The ref side used to stage NOTHING for the import: the
+/// ref's runtime-plugin-support rewrite never reached the fixture (a
+/// config drop-in OUTSIDE node_modules), so Bun's RUNTIME AUTO-INSTALL
+/// supplied the package — `@opentui/solid@0.9.12` FROM THE REGISTRY plus
+/// 285 transitive deps, printing the first progress frame
+/// `  🔍 Resolving [2/2]` onto the ref TUI's PTY under `CI=1` (the
+/// rig2c prove: the frame reproduced under the rig's reference stage
+/// with an empty cache; the registry version ≠ the checkout's pinned
+/// 0.5.14). With the link, node resolution finds the package in the
+/// fixture's own `node_modules` — no registry, no cache — and the
+/// reference stage's bunfig switches the auto-install OFF outright
+/// (`[install] auto = "disable"`, realchain_harness.rs's
+/// `write_ref_bunfig`): a boot-time unresolvable import on the ref side
+/// fails LOUDLY naming the package instead of fetching it. The port
+/// side's host-shim is the port's contract and stays as it is.
+///
+/// The link is removed as a LINK (never followed) — the sweep's
+/// `remove_tree` is symlink-safe (G-917) precisely so a staged link
+/// cannot empty the reference checkout's package.
+fn stage_ref_opentui_solid(fixture: &std::path::Path) {
+    let solid = ref_root().join("packages/tui/node_modules/@opentui/solid");
+    assert!(
+        solid.join("package.json").is_file(),
+        "G-896: the reference checkout's pinned @opentui/solid is missing ({} — set T9_REF_ROOT)",
+        solid.display()
+    );
+    let target = fixture.join("node_modules").join("@opentui").join("solid");
+    if target.symlink_metadata().is_ok() {
+        let _ = std::fs::remove_file(&target);
+    }
+    std::fs::create_dir_all(target.parent().expect("the @opentui scope dir"))
+        .expect("the fixture node_modules scope dir");
+    std::os::unix::fs::symlink(&solid, &target).unwrap_or_else(|e| {
+        panic!(
+            "G-896: stage the ref-side @opentui/solid link {} -> {}: {e}",
+            target.display(),
+            solid.display()
+        )
+    });
+}
+
 /// Stage one v21 fixture plugin into a sandbox's config drop-in
 /// (`<config-dir>/plugins/<name>/`). The two ends' app names differ:
 /// the ref's drop-in root is `$XDG_CONFIG_HOME/opencode` (v2's
@@ -192,6 +238,15 @@ fn stage_fixture(sandbox: &Sandbox, app_dir: &str, name: &str, tui_js: &str, shi
     std::fs::write(dir.join("tui.js"), tui_js).expect("tui.js");
     if shims {
         stage_opentui_shim(&dir);
+    } else if tui_js.contains("@opentui/solid") {
+        // G-896 (rig2c): the REF side resolves the fixture's
+        // `@opentui/solid` import DETERMINISTICALLY — a link to the
+        // reference checkout's own pinned package (no registry, no
+        // cache; the auto-install is OFF through the reference stage's
+        // bunfig). Only the fixtures that import it are staged the link
+        // (shapes + dialog) — the same condition the auto-install keyed
+        // on.
+        stage_ref_opentui_solid(&dir);
     }
     // The port's plugin discovery anchors on the CONFIG FILE's parent
     // (`discover_config_files` → the drop-in roots): the config file
@@ -510,8 +565,11 @@ fn v21_rig_cols(tag: &str, fixture: &str, cols: u16) -> V21Rig {
         .find(|(name, _)| *name == fixture)
         .map_or_else(|| panic!("unknown v21 fixture {fixture}"), |(_, js)| *js);
     // The port side stages the @opentui/solid shim (Bun's resolver
-    // caches the node_modules state at process start); the ref
-    // resolves @opentui/solid through its runtime-plugin-support.
+    // caches the node_modules state at process start); the ref side
+    // resolves @opentui/solid DETERMINISTICALLY — the checkout's own
+    // pinned package through the G-896 link (the auto-install that
+    // used to supply it from the registry is OFF through the reference
+    // stage's bunfig).
     stage_fixture(&rust, "opencode-rust", fixture, tui_js, true);
     stage_fixture(&refbox, "opencode", fixture, tui_js, false);
     rust.write_config(&[], "replay/claude-opus-4-7");

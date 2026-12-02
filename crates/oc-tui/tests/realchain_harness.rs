@@ -3109,13 +3109,46 @@ pub fn ref_stage(sandbox: &Sandbox) -> RefStage {
     let project = sandbox.root.join("project");
     std::fs::create_dir_all(&project).expect("ref project dir");
     std::fs::write(project.join("README.md"), "# t9 ref sandbox project\n").expect("project file");
-    // The preload MUST reach the self-spawned `serve --service` child;
-    // bunfig.toml in the inherited cwd is the one channel both the TUI
-    // and the managed server read.
-    std::fs::write(project.join("bunfig.toml"), format!("preload = [\"{}\"]\n", preload.display()))
-        .expect("write bunfig");
+    write_ref_bunfig(&project, &preload);
 
     RefStage { bun, entry, project }
+}
+
+/// Write the reference stage's `bunfig.toml` — the one config channel both
+/// the ref TUI and its self-spawned `serve --service` child read (the
+/// inherited cwd). It carries the solid preload AND the G-896 (rig2c)
+/// auto-install switch:
+///
+/// G-896 (rig2c): Bun's AUTO-INSTALL of an unresolvable import prints its
+/// first progress frame `  🔍 Resolving [2/2]` UNDER `CI=1` — the kill
+/// switch of the rig2 closure covers only the `bun install` CLI, not the
+/// runtime auto-install (the controller's probes after CI run 46677132130:
+/// `bun s.ts` importing an uninstalled package prints the frame with
+/// CI=1/CI=true alike and resolves the package FROM THE REGISTRY; the
+/// runner's row is that frame below the ref footer). The v21 shapes
+/// fixture's `@opentui/solid` import, staged resolvable on the port side
+/// only, is the import it answered for (the rig2c prove: the frame
+/// reproduced under the rig's reference stage with an empty cache, and
+/// the cache tree afterwards contained `@opentui/solid@0.9.12` + 285
+/// transitive deps — with the import line removed: no frame, no install).
+/// `[install] auto = "disable"` switches the auto-install OFF for the
+/// reference's whole process tree — VERIFIED against the pinned runner
+/// binary (sha256 a83d2637…, copied to a PID-unique path) and the local
+/// bun 1.3.10: with the switch, the same import FAILS LOUDLY
+/// (`error: Cannot find package '<pkg>' from <file>`) and prints NO
+/// frame; the ref's plugin reconcile surfaces the failure as the
+/// "Plugin failed:" toast (context.tsx:480-486). The reference's own
+/// plugin install is in-process Arborist (packages/util/src/npm.ts:211-224,
+/// `progress: false`) — it never consults `[install]`.
+fn write_ref_bunfig(project: &Path, preload: &Path) {
+    std::fs::write(
+        project.join("bunfig.toml"),
+        format!(
+            "preload = [\"{}\"]\n\n[install]\nauto = \"disable\"\n",
+            preload.display()
+        ),
+    )
+    .expect("write bunfig");
 }
 
 fn set_exec_bit(path: &Path) {
@@ -3554,7 +3587,25 @@ fn plugin_payload_stamp(source: &Path) -> Option<PathBuf> {
 /// legs exercise them under uid 65534 through the nonroot re-exec).
 fn copy_tree_readonly(source: &Path, target: &Path, writable: bool) {
     use std::os::unix::fs::PermissionsExt;
-    if source.is_file() {
+    // G-917 (rig2c): lstat FIRST — a link is staged AS A LINK (its target
+    // string copied), never content-followed. The old `source.is_file()`
+    // followed file links (staging their content); a directory link was
+    // copied content-followed; a DANGLING link panicked in `read_dir`
+    // below ("read plugin payload dir"). The payload registry's 16
+    // `.bin` file links are RELATIVE (`../oh-my-opencode-slim/…`), so
+    // re-creating them at the same relative position in the staged tree
+    // resolves to the staged copy — self-consistent.
+    let meta = std::fs::symlink_metadata(source)
+        .unwrap_or_else(|e| panic!("stat {}: {e}", source.display()));
+    if meta.file_type().is_symlink() {
+        let dest = std::fs::read_link(source)
+            .unwrap_or_else(|e| panic!("read link {}: {e}", source.display()));
+        std::fs::symlink(&dest, target).unwrap_or_else(|e| {
+            panic!("stage link {} -> {}: {e}", target.display(), dest.display())
+        });
+        return;
+    }
+    if meta.is_file() {
         std::fs::copy(source, target)
             .unwrap_or_else(|e| panic!("copy {} -> {}: {e}", source.display(), target.display()));
         let mut perms = std::fs::metadata(target).expect("staged file").permissions();
@@ -3627,19 +3678,41 @@ pub fn stage_plugins_g454(
 // sandbox trees; the sweep runs unconditionally, errors tolerated).
 // ---------------------------------------------------------------------------
 
-fn sandbox_registry_sweep() {
-    let prefix = format!("t9w1-{}-", std::process::id());
+/// G-914 (rig2c) — sweep the SANDBOX ROOTS of one pid (`t9w1-<pid>-*`):
+/// the re-exec child's roots (the child's own `sandbox_registry_sweep`
+/// keys on the CHILD's pid and never runs when the child reds through
+/// libtest with the roots still on disk); `sandbox_registry_sweep` calls
+/// this with OUR pid. Tolerant by design (a lane sweep must never fail
+/// the drop), but each failure is NAMED (the old `let _ =` was silent).
+fn sweep_sandboxes_for(pid: u32) {
+    let prefix = format!("t9w1-{pid}-");
     let Ok(entries) = std::fs::read_dir("/tmp/opencode") else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with(&prefix) {
-            let _ = remove_tree(&entry.path());
+            if let Err(error) = remove_tree(&entry.path()) {
+                eprintln!("[G-914] sweep of {} failed: {error}", entry.path().display());
+            }
         }
     }
 }
 
+fn sandbox_registry_sweep() {
+    sweep_sandboxes_for(std::process::id());
+}
+
 fn remove_tree(path: &Path) -> std::io::Result<()> {
-    if path.is_dir() {
+    // G-917 (rig2c): lstat FIRST — a symlink is `remove_file`d, never
+    // recursed. The old `path.is_dir()` follows a directory link, so a
+    // link planted inside a swept root chmod'ed and EMPTIED its target,
+    // then `remove_dir` on the link failed ENOTDIR with the error
+    // discarded. (`/tmp/opencode` is 1777: any local user can plant a
+    // `t9w1-<pid>-*` link; the payload registry holds 16 file links.)
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return std::fs::remove_file(path);
+    }
+    if meta.is_dir() {
         // G-904 (rig2b): clear the read-only bit on the way IN —
         // PRE-order, BEFORE the children are removed. The old order
         // (children first, chmod after the loop) works only for root:
@@ -3651,10 +3724,31 @@ fn remove_tree(path: &Path) -> std::io::Result<()> {
         let mut perms = std::fs::metadata(path)?.permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(path, perms)?;
+        // G-918 (rig2c): keep the FIRST child's (path, error) and CHAIN
+        // it into this directory's own error. The old loop discarded
+        // every child error (`let _ =`), so a root-owned 0555 dir planted
+        // inside a nobody-owned tree surfaced as bare "Directory not
+        // empty" from some ancestor — the pre-clean said nothing and the
+        // first visible error pointed away from the cause.
+        let mut first_child: Option<(PathBuf, std::io::Error)> = None;
         for entry in std::fs::read_dir(path)?.flatten() {
-            let _ = remove_tree(&entry.path());
+            if let Err(error) = remove_tree(&entry.path()) {
+                first_child.get_or_insert((entry.path(), error));
+            }
         }
-        std::fs::remove_dir(path)
+        let own = std::fs::remove_dir(path);
+        match (first_child, own) {
+            (None, result) => result,
+            (Some((child, error)), own_error) => Err(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "remove_tree {}: the first child {} could not be removed ({error}); \
+                     remove_dir: {own_error}",
+                    path.display(),
+                    child.display()
+                ),
+            )),
+        }
     } else {
         use std::os::unix::fs::PermissionsExt;
         let mut perms = std::fs::metadata(path)?.permissions();
@@ -5229,6 +5323,30 @@ mod rig1_unit_tests {
         }
     }
 
+    /// G-919 (rig2c) — save/restore an env knob around a leg (the
+    /// rig2_unit_tests shape): the g799 fixture's two variables are
+    /// guarded so a red restores them (the old restore was the test's
+    /// LAST statement).
+    struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+    impl EnvGuard {
+        fn arm(name: &'static str, value: Option<&str>) -> Self {
+            let saved = std::env::var_os(name);
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+            Self(name, saved)
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.1.take() {
+                Some(value) => std::env::set_var(self.0, value),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
     /// Restore the default (real) freshness guard even when a leg
     /// asserts while the counting hook is installed.
     struct HookReset;
@@ -5483,6 +5601,11 @@ mod rig1_unit_tests {
             Path::new("/tmp/opencode").join(format!("t9-rig1-g799-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&pin_dir);
         std::fs::create_dir_all(&pin_dir).expect("catalog pin dir");
+        // G-919 (rig2c): the pin dir is swept by a guard FROM THE MOMENT
+        // it exists — the old removal was the test's LAST statement, so
+        // any failing assertion above it left `t9-rig1-g799-*` on disk
+        // (the lane rig2b's proxy-poison prove left four such dirs).
+        let _pin_sweep = Sweep(pin_dir.clone());
         let catalog = pin_dir.join("api.json");
         // G-825 (rig2): the fixture body must pass the stage-time
         // validation (a JSON object at/above the size floor) — the
@@ -5496,11 +5619,14 @@ mod rig1_unit_tests {
             format!("{}\n", sha256_hex(fixture_body.as_bytes())),
         )
         .expect("fixture sidecar");
-        let saved_pin = std::env::var_os("T9_MODELS_PIN_DIR");
-        std::env::set_var("T9_MODELS_PIN_DIR", &pin_dir);
+        // G-919 (rig2c): both env variables are guarded — the old
+        // save/set/remove/restore was done by hand as the test's LAST
+        // statements, so a red left the canary SET and the pin dir
+        // override in the test process's env.
+        let _pin_guard = EnvGuard::arm("T9_MODELS_PIN_DIR", Some(pin_dir.to_str().unwrap()));
         // A canary OPENCODE* key in the TEST process env: the scrub
         // must keep it OUT of both ends' child envs.
-        std::env::set_var("OPENCODE_RIG1_CANARY", "leak");
+        let _canary_guard = EnvGuard::arm("OPENCODE_RIG1_CANARY", Some("leak"));
         let rust = sandbox("g799rs", 0);
         let _sweep = Sweep(rust.root.clone());
         let stage = RefStage {
@@ -5549,12 +5675,83 @@ mod rig1_unit_tests {
                 "G-799 ({label}): both ends boot from the ONE staged catalog file"
             );
         }
-        std::env::remove_var("OPENCODE_RIG1_CANARY");
-        match saved_pin {
-            Some(value) => std::env::set_var("T9_MODELS_PIN_DIR", value),
-            None => std::env::remove_var("T9_MODELS_PIN_DIR"),
+        // G-919: the guards own the cleanup — the pin dir sweep and both
+        // variables' restore run even when an assertion above reddens
+        // (the assertions themselves are unchanged).
+    }
+
+    /// G-919 (rig2c) PROVE — the g799 fixture's pin dir and env restore
+    /// are the test's LAST statements: a failing assertion ABOVE them
+    /// leaves `/tmp/opencode/t9-rig1-g799-<pid>` on disk and both
+    /// variables set in the test process (the lane rig2b's proxy-poison
+    /// prove left four such dirs behind). The PLANT: a file at the
+    /// sandbox root g799 creates (`t9w1-<pid>-g799rs`) reddens
+    /// `sandbox()`'s `expect("sandbox dir")` — a failing assertion AFTER
+    /// the pin dir and both variables are set, BEFORE the manual
+    /// cleanup. The fixture must adopt the Sweep/EnvGuard shape: no pin
+    /// dir, both variables restored, even on the red path. RED on the
+    /// unfixed tree (the leak + the env assertions below).
+    #[test]
+    fn g919_red_g799_leaves_no_pin_dir_or_env() {
+        let sb_root =
+            Path::new("/tmp/opencode").join(format!("t9w1-{}-g799rs000", std::process::id()));
+        let pin_dir =
+            Path::new("/tmp/opencode").join(format!("t9-rig1-g799-{}", std::process::id()));
+        let saved_pin = std::env::var_os("T9_MODELS_PIN_DIR");
+        let saved_canary = std::env::var_os("OPENCODE_RIG1_CANARY");
+        // The leg's own hygiene: the plant, a leaked pin dir and the two
+        // variables are cleaned even when the assertions below redden.
+        struct PlantClean {
+            sb_root: PathBuf,
+            pin_dir: PathBuf,
+            saved_pin: Option<std::ffi::OsString>,
+            saved_canary: Option<std::ffi::OsString>,
         }
-        let _ = std::fs::remove_dir_all(&pin_dir);
+        impl Drop for PlantClean {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.sb_root);
+                let _ = std::fs::remove_dir_all(&self.pin_dir);
+                match self.saved_pin.take() {
+                    Some(value) => std::env::set_var("T9_MODELS_PIN_DIR", value),
+                    None => std::env::remove_var("T9_MODELS_PIN_DIR"),
+                }
+                match self.saved_canary.take() {
+                    Some(value) => std::env::set_var("OPENCODE_RIG1_CANARY", value),
+                    None => std::env::remove_var("OPENCODE_RIG1_CANARY"),
+                }
+            }
+        }
+        let _plant_clean = PlantClean {
+            sb_root: sb_root.clone(),
+            pin_dir: pin_dir.clone(),
+            saved_pin: saved_pin.clone(),
+            saved_canary,
+        };
+        std::fs::write(&sb_root, b"g919 plant").expect("plant the failing sandbox root");
+        let outcome = std::panic::catch_unwind(
+            g799_catalog_switches_reach_both_ends_and_no_inherited_key,
+        );
+        assert!(
+            outcome.is_err(),
+            "G-919: the planted sandbox-root collision must redden g799 (a green instead — the \
+             plant failed)"
+        );
+        assert!(
+            !pin_dir.exists(),
+            "G-919: the pin dir LEAKED after a red: {} (the cleanup was the test's last \
+             statement)",
+            pin_dir.display()
+        );
+        assert!(
+            std::env::var_os("OPENCODE_RIG1_CANARY").is_none(),
+            "G-919: the canary stayed SET after a red (the env restore was the test's last \
+             statement)"
+        );
+        assert_eq!(
+            std::env::var_os("T9_MODELS_PIN_DIR"),
+            saved_pin,
+            "G-919: T9_MODELS_PIN_DIR was not restored after a red"
+        );
     }
 }
 
@@ -6196,6 +6393,15 @@ mod rig2_unit_tests {
     /// directly instead of recursing into another re-exec.
     const NONROOT_MARKER: &str = "T9_NONROOT_CHILD";
 
+    /// G-914 (rig2c) — the setpriv path is a KNOB (`T9_NONROOT_SETPRIV`,
+    /// default `/usr/bin/setpriv`) so the missing-binary environment
+    /// failure (darwin, a Linux without it at that path — the old
+    /// `spawn().expect` reddened with the chmod-order diagnosis) is
+    /// PRODUCIBLE: a wrong path must print an environment skip.
+    fn setpriv_path() -> String {
+        std::env::var("T9_NONROOT_SETPRIV").unwrap_or_else(|_| "/usr/bin/setpriv".into())
+    }
+
     /// G-904/WP1 (rig2b) — the NONROOT RE-EXEC mechanism. This dev box
     /// runs as root, and root ignores the 0o555/0o444 permission bits,
     /// so the chmod-order defect (G-904) is invisible to a plain
@@ -6206,9 +6412,7 @@ mod rig2_unit_tests {
     /// runs as root re-executes ITS OWN TEST BINARY under
     /// `setpriv --reuid=65534 --regid=65534 --clear-groups`
     /// (nobody/nogroup) with `--exact <full test name> --nocapture` and
-    /// this marker env: the parent asserts the child's exit status and
-    /// prints its output — the same outcome the unprivileged branch
-    /// asserts. The test binary and every path the body writes must be
+    /// this marker env. The test binary and every path the body writes must be
     /// reachable by uid 65534: `/tmp/opencode` is 1777 and the
     /// repository and target directories are 0755 (read from this box
     /// at dispatch); the child's HOME points at its own `/tmp/opencode`
@@ -6218,6 +6422,27 @@ mod rig2_unit_tests {
     /// `#[path]`-included under a different module path by every
     /// realchain binary, so the name is derived per binary, not
     /// hand-written.
+    ///
+    /// G-913 (rig2c): the parent's green now requires the CHILD'S OWN
+    /// libtest banners — `running 1 test` AND `test result: ok. 1
+    /// passed; 0 failed` — BEFORE any status assertion. Exit status
+    /// alone is worthless: libtest exits 0 when its filter matches ZERO
+    /// tests, so a renamed fn, a moved module or an `#[ignore]` used to
+    /// certify a green while the body never ran (the lane rig2b's own
+    /// first run: `44 tests run: 44 passed` in 0.091 s). Zero matched
+    /// tests is a HARD RED naming the derived name.
+    ///
+    /// G-914 (rig2c): failures are CLASSIFIED on the child's output —
+    /// no libtest banner at all (a missing setpriv, an ENOENT spawn, a
+    /// uid that cannot traverse) is a PRINTED environment skip carrying
+    /// the child's stderr (the riders' `PAYLOAD-ROOT SKIP` shape); `1
+    /// failed` is a red QUOTING the child's panic (the old message
+    /// hard-coded "the chmod order is broken" for every failure). The
+    /// HOME fixture is swept by a guard FROM THE MOMENT it exists, the
+    /// child carries PR_SET_PDEATHSIG (a killed parent takes it down),
+    /// the wait is BOUNDED (240 s — the slowest wrapped leg runs in
+    /// ~60 s), and the parent sweeps the child's `t9w1-<child-pid>-*`
+    /// roots after the wait.
     fn nonroot_body_or_reexec(name: &str, body: impl FnOnce()) {
         if std::env::var_os(NONROOT_MARKER).is_some() {
             // The re-exec child: the body runs here, as the uid setpriv chose.
@@ -6233,39 +6458,129 @@ mod rig2_unit_tests {
         let exe = std::env::current_exe().expect("G-904: the test binary path");
         let home = Path::new("/tmp/opencode").join(format!("t9-rig2b-home-{}", std::process::id()));
         std::fs::create_dir_all(&home).expect("G-904: the child HOME fixture dir");
+        // G-914: the guard is armed the MOMENT the fixture exists — the
+        // old cleanup ran only after a successful wait, so a killed
+        // parent (or a wait that never completed) leaked a nobody-owned
+        // dir no sweep clears (`sandbox_registry_sweep` keys on THIS
+        // pid, and the `t9-rig2b-home-*` name is outside its prefix).
+        let _home_sweep = Sweep(home.clone());
         // libtest names a test by its module path from the CRATE ROOT
         // (the leading crate name stripped) — `module_path!()` carries
         // the crate name, so it is dropped here.
         let module = module_path!();
         let module = module.split_once("::").map_or(module, |(_, rest)| rest);
-        let mut cmd = std::process::Command::new("/usr/bin/setpriv");
+        let derived = format!("{module}::{name}");
+        let mut cmd = std::process::Command::new(setpriv_path());
         cmd.arg("--reuid=65534")
             .arg("--regid=65534")
             .arg("--clear-groups")
             .arg(&exe)
             .arg("--exact")
-            .arg(format!("{module}::{name}"))
+            .arg(&derived)
             .arg("--nocapture")
             .env(NONROOT_MARKER, "1")
             .env("HOME", &home)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        let child = cmd.spawn().expect("G-904: the setpriv re-exec spawn");
+        // G-914: the child dies with this test process (PR_SET_PDEATHSIG;
+        // the spawn is synchronous on the test thread, so the
+        // async-worker caveat documented on `arm_pdeathsig` does not
+        // apply — a killed parent no longer strands the re-exec child).
+        arm_pdeathsig(&mut cmd);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                // G-914: a spawn failure is an ENVIRONMENT problem (a
+                // missing setpriv binary, ENOENT) — a PRINTED skip with
+                // the error, never the chmod-order red.
+                eprintln!(
+                    "G-914 SETPRIV-REEXEC SKIP: the re-exec of {name} could not be spawned \
+                     ({error}; setpriv path {}) — an environment failure, not the chmod order",
+                    setpriv_path()
+                );
+                return;
+            }
+        };
         let pid = child.id();
-        let output = child.wait_with_output().expect("G-904: wait for the re-exec child");
+        // G-914: the wait is BOUNDED — a hung child used to block the
+        // parent forever (the piped wait never EOFs). On expiry the child
+        // is killed through our own handle and the red carries everything
+        // collected so far.
+        let stdout_pipe = child.stdout.take().expect("the child stdout pipe");
+        let stderr_pipe = child.stderr.take().expect("the child stderr pipe");
+        use std::io::Read;
+        fn drain<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        }
+        let out_handle = drain(stdout_pipe);
+        let err_handle = drain(stderr_pipe);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if std::time::Instant::now() > deadline {
+                        let _ = child.kill();
+                        let status = child.wait().expect("reap the killed re-exec child");
+                        let stdout = String::from_utf8_lossy(&out_handle.join().unwrap_or_default());
+                        let stderr = String::from_utf8_lossy(&err_handle.join().unwrap_or_default());
+                        sweep_sandboxes_for(pid);
+                        panic!(
+                            "G-914: the re-exec child of {name} (pid {pid}) did not finish \
+                             within 240 s — killed through our own handle\n--- child stdout \
+                             ---\n{stdout}\n--- child stderr ---\n{stderr}"
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => panic!("G-914: try_wait on the re-exec child {pid}: {error}"),
+            }
+        };
+        let stdout = String::from_utf8_lossy(&out_handle.join().unwrap_or_default()).into_owned();
+        let stderr = String::from_utf8_lossy(&err_handle.join().unwrap_or_default()).into_owned();
         println!(
-            "G-904 nonroot re-exec: child pid {pid}, status {:?}\n--- child stdout ---\n{}\n--- \
+            "G-904 nonroot re-exec: child pid {pid}, status {status:?}\n--- child stdout ---\n{}\n--- \
              child stderr ---\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
+            stdout, stderr
         );
-        let _ = remove_tree(&home);
+        // G-914: the child's sandbox roots (`t9w1-<child-pid>-*`) are
+        // swept by the PARENT after the wait — a red child exits through
+        // libtest with its roots still on disk.
+        sweep_sandboxes_for(pid);
+        // G-913: the child's own libtest banners, BEFORE any status
+        // assertion.
+        if !stdout.contains("running 1 test") {
+            if stdout.contains("running 0 tests") {
+                panic!(
+                    "G-913: the non-root re-exec matched ZERO tests — the derived libtest name \
+                     {derived:?} is stale (the fn was renamed, moved or #[ignore]d); the body \
+                     never ran"
+                );
+            }
+            // G-914: no libtest banner at all — the child never reached
+            // the test runner (a uid that cannot traverse the binary, a
+            // crash before main) — a PRINTED environment skip with the
+            // child's stderr, never the chmod-order red.
+            eprintln!(
+                "G-914 SETPRIV-REEXEC SKIP: the child never reached libtest (derived name \
+                 {derived:?})\n--- child stderr ---\n{stderr}"
+            );
+            return;
+        }
+        if !stdout.contains("test result: ok. 1 passed; 0 failed") {
+            panic!(
+                "G-914: the unprivileged re-exec of {name} (uid 65534, pid {pid}) RAN AND \
+                 FAILED — the child's own red:\n--- child stdout ---\n{stdout}\n--- child \
+                 stderr ---\n{stderr}"
+            );
+        }
         assert!(
-            output.status.success(),
-            "G-904: the unprivileged re-exec of {name} (uid 65534) failed with {:?} — the chmod \
-             order is broken for a non-root uid (child output above)",
-            output.status
+            status.success(),
+            "G-914: the re-exec child of {name} exited {status:?} although its test passed"
         );
     }
 
@@ -6293,7 +6608,23 @@ mod rig2_unit_tests {
             // G-904 (rig2b): through `remove_tree` — a leftover from a
             // failed prior run carries 0555 dirs, which a plain
             // `remove_dir_all` cannot clear for a non-root uid.
-            let _ = remove_tree(&root);
+            // G-918 (rig2c): the pre-clean over a leftover from a run
+            // under ANOTHER uid used to be silent (`let _ =` — the first
+            // visible error was `create_dir_all`'s "source tree:
+            // Permission denied", pointing away from the cause): the
+            // failure now PRINTS the path, the owner's uid and the errno
+            // (the chained error carries the first child's path too).
+            if let Err(error) = remove_tree(&root) {
+                use std::os::unix::fs::MetadataExt;
+                let owner = std::fs::symlink_metadata(&root)
+                    .map(|meta| meta.uid().to_string())
+                    .unwrap_or_else(|meta_error| format!("unknown ({meta_error})"));
+                eprintln!(
+                    "[G-918] pre-clean of {} failed (owner uid {owner}): {error} — a leftover \
+                     from a run under another uid",
+                    root.display()
+                );
+            }
             std::fs::create_dir_all(root.join("src/sub")).expect("source tree");
             std::fs::write(root.join("src/a.txt"), "a").expect("file");
             std::fs::write(root.join("src/sub/b.txt"), "b").expect("file");
@@ -6352,11 +6683,13 @@ mod rig2_unit_tests {
         let root = sb.root.clone();
         // Real vs synthetic: the payload registry root must be readable
         // by THIS uid — a metadata check alone can pass while the bytes
-        // stay unreadable, so a real FILE is read.
-        let real_payload = PLUGIN_SPECS.iter().any(|(name, _)| {
-            plugin_payload_stamp(&plugin_payload_root().join(name))
-                .is_some_and(|stamp| std::fs::read(stamp.join("package.json")).is_ok())
-        });
+        // stay unreadable, so a real FILE is read. G-914 (rig2c): the
+        // check reads the SUPERPOWERS payload ITSELF (the one this leg
+        // stages) — the old `PLUGIN_SPECS.iter().any(...)` picked the
+        // real branch on ANY readable payload and then panicked inside
+        // `stage_plugins_g454` when only the OTHER one was readable.
+        let real_payload = plugin_payload_stamp(&plugin_payload_root().join("superpowers"))
+            .is_some_and(|stamp| std::fs::read(stamp.join("package.json")).is_ok());
         let staged_roots: Vec<PathBuf> = if real_payload {
             let specs = stage_plugins_g454(&sb, false, Some("superpowers"), false);
             assert_eq!(specs.len(), 1, "G-904: the one restricted spec staged ({specs:?})");
@@ -6442,6 +6775,355 @@ mod rig2_unit_tests {
         assert_eq!(
             sha256_hex(b"The quick brown fox jumps over the lazy dog"),
             "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
+        );
+    }
+
+    // -- rig2c — the PROVE-FIRST legs (G-913, G-914, G-917, G-918) --------
+
+    /// The caught panic's message (the legs below assert on it).
+    fn panic_text(error: Box<dyn std::any::Any + Send>) -> String {
+        if let Some(text) = error.downcast_ref::<&str>() {
+            (*text).to_owned()
+        } else if let Some(text) = error.downcast_ref::<String>() {
+            text.clone()
+        } else {
+            "<non-string panic>".to_owned()
+        }
+    }
+
+    /// G-913 PROVE — the nonroot re-exec's parent asserted ONLY the
+    /// child's exit status: libtest exits 0 when its `--exact` filter
+    /// matches ZERO tests, so a renamed fn, a moved module or an
+    /// `#[ignore]` turned the only non-root proof into a silent green
+    /// while the body NEVER ran (the lane rig2b's own first run:
+    /// `44 tests run: 44 passed` in 0.091 s — every non-root leg a fake
+    /// green; the valid run: `0 passed, 44 failed`). This leg passes a
+    /// DELIBERATELY WRONG derived name; the helper must hard-red NAMING
+    /// the derived name. RED on the unfixed tree: the wrong name is
+    /// certified green by the status alone (the `expect_err` below
+    /// fires).
+    #[test]
+    fn g913_zero_test_child_is_a_hard_red() {
+        if unsafe { libc::getuid() } != 0 {
+            eprintln!(
+                "G-913 prove: the parent's guard only exists in the root re-exec branch — this \
+                 process is unprivileged (the CI runner shape); skipped"
+            );
+            return;
+        }
+        let wrong = "g913_no_such_test_the_wrong_derived_name";
+        let outcome = std::panic::catch_unwind(|| {
+            nonroot_body_or_reexec(wrong, || {
+                panic!("G-913: the body must NEVER run under a wrong derived name");
+            });
+        });
+        let error = outcome.expect_err(
+            "G-913: a ZERO-TEST child (the wrong derived name) was certified GREEN by the exit \
+             status alone — the body never ran",
+        );
+        let text = panic_text(error);
+        assert!(
+            text.contains(wrong),
+            "G-913: the hard red must NAME the derived libtest name ({wrong:?}): {text}"
+        );
+    }
+
+    /// G-914 PROVE — a missing `/usr/bin/setpriv` (darwin, a Linux without
+    /// it at that path) used to PANIC at `spawn().expect` (an ENOENT red
+    /// misread as the chmod-order defect). Through the `T9_NONROOT_SETPRIV`
+    /// knob this leg points the helper at a path that does not exist: the
+    /// helper must PRINT an environment skip and return — never a red.
+    /// RED on the unfixed tree: the knob does not exist, the re-exec runs,
+    /// the body's panic reddens the child and the parent reds with the
+    /// hard-coded chmod-order diagnosis.
+    #[test]
+    fn g914_missing_setpriv_prints_an_environment_skip() {
+        let _knob = EnvGuard::arm("T9_NONROOT_SETPRIV", Some("/nonexistent/rig2c/setpriv"));
+        let outcome = std::panic::catch_unwind(|| {
+            nonroot_body_or_reexec("g914_missing_setpriv_prints_an_environment_skip", || {
+                // The marker is set ONLY on this leg's re-exec child: the
+                // body must never run there — the spawn was supposed to
+                // FAIL. The unprivileged direct branch (the CI runner)
+                // has no parent classification to prove: it just reports.
+                assert!(
+                    std::env::var_os(NONROOT_MARKER).is_none(),
+                    "G-914: the body ran although the re-exec spawn was poisoned — a green \
+                     child of a spawn that must fail"
+                );
+                eprintln!(
+                    "G-914 prove: the unprivileged branch runs the body directly — nothing to \
+                     prove here"
+                );
+            });
+        });
+        assert!(
+            outcome.is_ok(),
+            "G-914: a spawn failure (missing setpriv) must be a PRINTED environment skip, never \
+             a red: {}",
+            panic_text(outcome.unwrap_err())
+        );
+    }
+
+    /// G-914 PROVE — a red child's diagnosis, leaks and sweep: the child
+    /// (uid 65534) creates a sandbox root and panics; the parent must red
+    /// QUOTING the child's panic (the old message hard-coded "the chmod
+    /// order is broken" for EVERY failure — a binary or a path uid 65534
+    /// cannot traverse read as the chmod-order defect), and no HOME
+    /// fixture and no `t9w1-<child-pid>-*` root may survive the red (the
+    /// old code swept the HOME only after a successful wait, and the
+    /// child's roots never — `sandbox_registry_sweep` keys on the
+    /// PARENT's pid).
+    #[test]
+    fn g914_child_failure_names_the_cause_and_sweeps() {
+        let home = Path::new("/tmp/opencode").join(format!("t9-rig2b-home-{}", std::process::id()));
+        let outcome = std::panic::catch_unwind(|| {
+            nonroot_body_or_reexec("g914_child_failure_names_the_cause_and_sweeps", || {
+                // The marker is set ONLY on this leg's re-exec child (uid
+                // 65534): the child creates a sandbox root and panics —
+                // the parent must red quoting THIS panic and sweep both
+                // the HOME fixture and the child's roots. The
+                // unprivileged direct branch (the CI runner) has no
+                // parent classification to prove: it just reports.
+                if std::env::var_os(NONROOT_MARKER).is_some() {
+                    let _sb = sandbox("g914p", 0);
+                    panic!(
+                        "G-914 FORCED CHILD PANIC: the parent's red must quote THIS line, never \
+                         the hard-coded chmod diagnosis"
+                    );
+                }
+                eprintln!(
+                    "G-914 prove: the unprivileged branch runs the body directly — nothing to \
+                     prove here"
+                );
+            });
+        });
+        let text = panic_text(
+            outcome.expect_err("G-914: the forced child panic must redden the parent"),
+        );
+        assert!(
+            text.contains("G-914 FORCED CHILD PANIC"),
+            "G-914: the red must quote the child's panic — got: {text}"
+        );
+        assert!(
+            !text.contains("the chmod order is broken"),
+            "G-914: the hard-coded chmod-order diagnosis must be gone — got: {text}"
+        );
+        assert!(
+            !home.exists(),
+            "G-914: the HOME fixture survived the red: {}",
+            home.display()
+        );
+        // The red child's sandbox root (`t9w1-<child-pid>-g914p*`): the tag
+        // is this leg's alone — nothing may carry it after the red (a
+        // nobody-owned 0555-staged root no parent sweep cleared).
+        let leaked: Vec<String> = std::fs::read_dir("/tmp/opencode")
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_name().to_string_lossy().contains("-g914p"))
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            leaked.is_empty(),
+            "G-914: the red child's sandbox root leaked (nobody-owned, no sweep clears it): \
+             {leaked:?}"
+        );
+    }
+
+    /// G-917 PROVE — `remove_tree` follows symlinks: a link to a directory
+    /// inside a swept root would chmod and EMPTY the target, then
+    /// `remove_dir` on the link fails ENOTDIR (the error discarded). The
+    /// leg plants `root/link -> <an outside dir with a file>`: on the
+    /// unfixed tree the OUTSIDE FILE IS DELETED. The fixed tree removes
+    /// the link as a link and the outside file survives.
+    #[test]
+    fn g917_planted_link_does_not_empty_its_target() {
+        let base = Path::new("/tmp/opencode").join(format!("t9-rig2c-g917-{}", std::process::id()));
+        let _sweep = Sweep(base.clone());
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).expect("the outside dir");
+        std::fs::write(outside.join("keep.txt"), b"G-917: I must survive").expect("the outside file");
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).expect("the planted root");
+        std::os::unix::fs::symlink(&outside, root.join("link")).expect("plant the dir link");
+        remove_tree(&root).expect("G-917: remove the planted root");
+        assert!(
+            outside.join("keep.txt").exists(),
+            "G-917: the link's TARGET was emptied — the outside file is gone"
+        );
+        assert!(!root.exists(), "G-917: the planted root is gone");
+        assert!(
+            std::fs::symlink_metadata(root.join("link")).is_err(),
+            "G-917: the link itself is gone (removed as a link, never recursed)"
+        );
+    }
+
+    /// G-917 PROVE (the copy side) — `copy_tree_readonly` follows links:
+    /// a directory link is copied CONTENT-FOLLOWED and a DANGLING link
+    /// panics in `read_dir` ("read plugin payload dir"). The fixed tree
+    /// stages a link AS A LINK (its target string copied) and a dangling
+    /// link as a dangling link.
+    #[test]
+    fn g917_copy_stages_links_as_links() {
+        let base = Path::new("/tmp/opencode").join(format!("t9-rig2c-g917c-{}", std::process::id()));
+        let _sweep = Sweep(base.clone());
+        let src = base.join("src");
+        std::fs::create_dir_all(src.join("real")).expect("the src dir");
+        std::fs::write(src.join("real/file.txt"), b"x").expect("the src file");
+        std::os::unix::fs::symlink(Path::new("real"), src.join("dir-link")).expect("the dir link");
+        std::os::unix::fs::symlink(Path::new("nowhere"), src.join("dangling"))
+            .expect("the dangling link");
+        let staged = base.join("staged");
+        let outcome = std::panic::catch_unwind(|| copy_tree_readonly(&src, &staged, false));
+        assert!(
+            outcome.is_ok(),
+            "G-917: the copy must not panic on a dangling link: {}",
+            panic_text(outcome.unwrap_err())
+        );
+        let link = staged.join("dir-link");
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok_and(|meta| meta.file_type().is_symlink()),
+            "G-917: a directory link must be staged AS A LINK, never content-followed"
+        );
+        assert_eq!(
+            std::fs::read_link(&link).expect("read the staged link"),
+            Path::new("real"),
+            "G-917: the staged link points at the same relative target"
+        );
+        assert!(
+            std::fs::symlink_metadata(staged.join("dangling"))
+                .is_ok_and(|meta| meta.file_type().is_symlink()),
+            "G-917: a dangling link is staged as a dangling link (no panic)"
+        );
+    }
+
+    /// G-918 PROVE — `remove_tree` loses the first child's error: a
+    /// root-owned 0555 dir planted inside a nobody-owned tree cannot be
+    /// chmod'd by the nobody uid (EPERM); the old code discarded every
+    /// child error (`let _ =`) and the caller saw only `remove_dir`'s
+    /// ENOTEMPTY ("Directory not empty (os error 39)" — the pre-clean
+    /// said nothing and the first visible error was `create_dir_all`'s
+    /// "source tree: Permission denied"). The fixed error must CHAIN the
+    /// first child's path and errno into the parent's error. The EPERM
+    /// only bites a non-root uid, so the assertion runs as the re-exec
+    /// child (the planted path travels through the env var the child
+    /// inherits).
+    #[test]
+    fn g918_planted_unremovable_child_is_named() {
+        if let Some(tree) = std::env::var_os("T9_RIG2C_G918_TREE") {
+            // The re-exec child (uid 65534): the planted tree is the
+            // PARENT's (its pid baked into the path).
+            let tree = PathBuf::from(tree);
+            let locked = tree.join("inner/locked");
+            let locked_text = locked.display().to_string();
+            let error = remove_tree(&tree)
+                .expect_err("G-918: the planted tree is NOT removable as uid 65534");
+            let text = error.to_string();
+            assert!(
+                text.contains(&locked_text) && text.contains("os error 1"),
+                "G-918: the error must CHAIN the first child's path and errno ({locked_text}, \
+                 EPERM) into the parent's error — got: {text}"
+            );
+            return;
+        }
+        if unsafe { libc::getuid() } != 0 {
+            eprintln!(
+                "G-918 prove: the planted root-owned child needs a root planter — this process \
+                 is unprivileged; skipped"
+            );
+            return;
+        }
+        let base = Path::new("/tmp/opencode").join(format!("t9-rig2c-g918-{}", std::process::id()));
+        let _sweep = Sweep(base.clone());
+        // The planted tree: nobody-owned, with a ROOT-owned 0555 dir inside.
+        let tree = base.join("tree");
+        std::fs::create_dir_all(tree.join("inner/locked")).expect("plant the tree");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(tree.join("inner/locked")).expect("the locked dir").permissions();
+            perms.set_mode(0o555);
+            std::fs::set_permissions(tree.join("inner/locked"), perms)
+                .expect("chmod the planted child");
+        }
+        for path in [&tree, &tree.join("inner")] {
+            std::os::unix::fs::chown(path, Some(65534), Some(65534))
+                .unwrap_or_else(|e| panic!("G-918: chown {}: {e}", path.display()));
+        }
+        let _knob = EnvGuard::arm(
+            "T9_RIG2C_G918_TREE",
+            Some(tree.display().to_string().as_str()),
+        );
+        let outcome = std::panic::catch_unwind(|| {
+            nonroot_body_or_reexec("g918_planted_unremovable_child_is_named", || {
+                unreachable!("the child takes the env-var branch at the top of this test")
+            });
+        });
+        assert!(
+            outcome.is_ok(),
+            "G-918: the child's chained-error assertion failed: {}",
+            panic_text(outcome.unwrap_err())
+        );
+    }
+
+    // -- rig2c — the fixed-behavior pins (new functions) --------------------
+
+    /// G-919 — the EnvGuard restores both variables even when the guarded
+    /// leg reds (the g799 fixture's shape; the pin-leg below plants a
+    /// failing assertion between arm and drop).
+    #[test]
+    fn g919_envguard_restores_both_variables() {
+        // Both knobs are set to sentinel values and then a failing
+        // assertion "reddens" between arm and drop: the drop (the scope
+        // end) must restore the pre-arm state (unset here).
+        std::env::remove_var("T9_MODELS_PIN_DIR");
+        std::env::remove_var("OPENCODE_RIG1_CANARY");
+        let outcome = {
+            let _pin = EnvGuard::arm("T9_MODELS_PIN_DIR", Some("/tmp/opencode/rig2c-envguard"));
+            let _canary = EnvGuard::arm("OPENCODE_RIG1_CANARY", Some("leak"));
+            std::panic::catch_unwind(|| {
+                panic!("G-919: the planted failing assertion");
+            })
+        };
+        assert!(outcome.is_err(), "the planted assertion must redden");
+        assert!(
+            std::env::var_os("T9_MODELS_PIN_DIR").is_none(),
+            "G-919: T9_MODELS_PIN_DIR must be unset after the guards drop"
+        );
+        assert!(
+            std::env::var_os("OPENCODE_RIG1_CANARY").is_none(),
+            "G-919: the canary must be unset after the guards drop"
+        );
+    }
+
+    /// G-896 — the reference stage's bunfig carries the auto-install
+    /// switch (`[install] auto = "disable"`): Bun's AUTO-INSTALL of an
+    /// unresolvable import prints its first progress frame
+    /// `  🔍 Resolving [2/2]` UNDER `CI=1` (the rig2 closure's kill
+    /// switch covers only the `bun install` CLI), so the switch is the
+    /// one channel that silences the frame for the reference's whole
+    /// process tree — verified against the pinned runner binary and the
+    /// local bun (the switch makes the same import fail LOUDLY with NO
+    /// frame). The preload line is unchanged.
+    #[test]
+    fn g896_ref_bunfig_disables_auto_install() {
+        let base = Path::new("/tmp/opencode").join(format!("t9-rig2c-g896f-{}", std::process::id()));
+        let _sweep = Sweep(base.clone());
+        let project = base.join("project");
+        std::fs::create_dir_all(&project).expect("the project dir");
+        let preload = PathBuf::from("/opt/ref/preload.js");
+        write_ref_bunfig(&project, &preload);
+        let text = std::fs::read_to_string(project.join("bunfig.toml"))
+            .unwrap_or_else(|e| panic!("read the staged bunfig: {e}"));
+        assert!(
+            text.contains(&format!("preload = [\"{}\"]", preload.display())),
+            "G-896: the bunfig still carries the preload — got:\n{text}"
+        );
+        assert!(
+            text.contains("[install]") && text.contains("auto = \"disable\""),
+            "G-896: the bunfig must carry [install] auto = \"disable\" (Bun's runtime \
+             auto-install prints its progress frame under CI=1) — got:\n{text}"
         );
     }
 }
