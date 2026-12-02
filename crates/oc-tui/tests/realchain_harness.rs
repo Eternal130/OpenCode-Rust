@@ -433,36 +433,77 @@ fn sha256_file(path: &Path) -> Option<String> {
 }
 
 /// G-902 (rig2b) — a PIN file's sha256, remembered by the file's
-/// IDENTITY (path, length, mtime): the digest is COMPUTED once per
-/// process per identity instead of once per SPAWN. Before this memo,
-/// `Sandbox::env` re-verified the catalog pin and `Sandbox::command`
-/// the rg pin at EVERY use (`models_catalog_file` / `pinned_rg` cache
-/// only the PATH): a 6.6 MB catalog plus a 5.4 MB rg re-hashed
-/// through the pure, unoptimized-profile `sha256_hex` at every rig
-/// spawn put seconds of pure hashing into every gate and every timing
-/// (`g773` 1.4–1.7 s → 7.15–7.87 s per copy, `g799` 0.01 s → 5–8 s;
-/// +3.6…+11.8 s on each of the 49 pair tests). The refusal semantics
-/// are UNCHANGED — an identity change (a swapped or rewritten file:
-/// its length or mtime moves) re-hashes immediately and refuses on
-/// mismatch exactly as before, and the expected value is still
-/// compared on every call (a swapped sidecar or pin table row refuses
-/// without a file change); a same-identity file returns the
-/// remembered digest. No shelling out to a hasher — the pure
-/// `sha256_hex` stays the hasher.
+/// IDENTITY (path, device, inode, length, mtime): the digest is
+/// COMPUTED once per process per identity instead of once per SPAWN.
+/// Before this memo, `Sandbox::env` re-verified the catalog pin and
+/// `Sandbox::command` the rg pin at EVERY use (`models_catalog_file` /
+/// `pinned_rg` cache only the PATH): a 6.6 MB catalog plus a 5.4 MB rg
+/// re-hashed through the pure, unoptimized-profile `sha256_hex` at
+/// every rig spawn put seconds of pure hashing into every gate and
+/// every timing (`g773` 1.4–1.7 s → 7.15–7.87 s per copy, `g799`
+/// 0.01 s → 5–8 s; +3.6…+11.8 s on each of the 49 pair tests). The
+/// refusal semantics are UNCHANGED — an identity change re-hashes
+/// immediately and refuses on mismatch exactly as before, and the
+/// expected value is still compared on every call (a swapped sidecar
+/// or pin table row refuses without a file change); a same-identity
+/// file returns the remembered digest. No shelling out to a hasher —
+/// the pure `sha256_hex` stays the hasher.
+///
+/// G-916 (pin2) — the identity carries the file's DEVICE and INODE
+/// (the `MetadataExt` fields the old (path, length, mtime) key
+/// ignored): a SWAPPED file — a rename replaces the inode, the fetch's
+/// own `os.replace` path and the same-length tamper that writes a temp
+/// file and renames it over the pin — re-hashes even when the length
+/// and the mtime are held exactly equal. An in-place rewrite that
+/// preserves the length AND the mtime AND the inode stays invisible to
+/// the identity (the residual hole G-922's identity-recorded-sidecar
+/// ruling weighs against the re-hash cost).
 fn pinned_file_digest(path: &Path) -> Option<String> {
-    // G-902 (rig2b): the memo's key — the file's identity.
-    type PinIdentity = (PathBuf, u64, std::time::SystemTime);
-    type PinDigestMemo = std::collections::HashMap<PinIdentity, String>;
-    static MEMO: std::sync::OnceLock<std::sync::Mutex<PinDigestMemo>> = std::sync::OnceLock::new();
     let meta = std::fs::metadata(path).ok()?;
-    let identity = (path.to_path_buf(), meta.len(), meta.modified().ok()?);
-    let memo = MEMO.get_or_init(std::sync::Mutex::default);
+    let identity = pin_identity(path, &meta)?;
+    let memo = pin_digest_memo();
     if let Some(hit) = memo.lock().expect("pin digest memo").get(&identity) {
         return Some(hit.clone());
     }
     let digest = sha256_file(path)?;
     memo.lock().expect("pin digest memo").insert(identity, digest.clone());
     Some(digest)
+}
+
+/// G-916 (pin2) — the pin memo's key: (path, dev, ino, length, mtime).
+/// See `pinned_file_digest`'s doc for what each member buys.
+type PinIdentity = (PathBuf, u64, u64, u64, std::time::SystemTime);
+
+/// G-902 (rig2b) — the process-wide pin digest memo (one hash per file
+/// identity per process).
+type PinDigestMemo = std::collections::HashMap<PinIdentity, String>;
+
+fn pin_digest_memo() -> &'static std::sync::Mutex<PinDigestMemo> {
+    static MEMO: std::sync::OnceLock<std::sync::Mutex<PinDigestMemo>> = std::sync::OnceLock::new();
+    MEMO.get_or_init(std::sync::Mutex::default)
+}
+
+/// G-916 (pin2) — the file's identity for the memo key: the path, the
+/// device, the INODE, the length and the mtime (`None` when the mtime
+/// is unreadable — an identity the memo cannot key on).
+fn pin_identity(path: &Path, meta: &std::fs::Metadata) -> Option<PinIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    Some((path.to_path_buf(), meta.dev(), meta.ino(), meta.len(), meta.modified().ok()?))
+}
+
+/// G-921 (pin2) — remember a digest for a file's CURRENT identity: the
+/// staged rg copy INHERITS its source's verified digest (the bytes
+/// were just copied, so the entry is truthful — the copy's own
+/// identity, the source's digest); the per-rig resolution of the
+/// staged copy below is then a MEMO HIT instead of a second 5.4 MB
+/// hash. An identity change (the staged file swapped) re-hashes as
+/// usual — the entry never overrides a refusal path.
+fn remember_pinned_digest(path: &Path, digest: &str) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if let Some(identity) = pin_identity(path, &meta) {
+            pin_digest_memo().lock().expect("pin digest memo").insert(identity, digest.to_owned());
+        }
+    }
 }
 
 /// One `.test-logs` artifact file per harness instance.
@@ -2300,11 +2341,17 @@ fn port_rg_resolution(pinned: Option<&Path>) -> ResolvedRg {
 
 /// One resolved rg entry: path, the version that binary prints, and
 /// its sha256 (the [G-798] line and the `rig` block's fields).
+/// G-921 (pin2): the digest rides the identity memo — the rig setup's
+/// `pinned_rg()` verify already hashed the pin, and the staged copy's
+/// entry is seeded at the copy (`ref_stage`), so the two per-rig
+/// resolutions (the port pin and the staged copy) are MEMO HITS
+/// instead of two more 5.4 MB hashes. An identity change (a swapped
+/// binary) re-hashes as usual.
 fn resolved_rg_of(path: &Path) -> ResolvedRg {
     ResolvedRg {
         path: Some(path.to_path_buf()),
         version: rg_version(path),
-        sha256: sha256_file(path),
+        sha256: pinned_file_digest(path),
     }
 }
 
@@ -2919,19 +2966,26 @@ fn stage_models_catalog() -> Option<PathBuf> {
     let sidecar = file.with_extension("json.sha256");
     // G-825: fresh means the mtime window AND a sidecar the body still
     // matches — an mtime-only check once trusted any file younger
-    // than a day, whatever its bytes.
-    let mtime_fresh = file
-        .metadata()
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|mtime| mtime.elapsed().ok())
-        .is_some_and(|age| age < Duration::from_hours(24));
-    let digest_fresh = verify_catalog_digest(&file, &sidecar).is_ok();
-    if !(mtime_fresh && digest_fresh) {
+    // than a day, whatever its bytes. G-902 (rig2b): the verify's
+    // digest rides the identity memo — the process's FIRST hash of
+    // the body happens here, OUTSIDE every lock (G-915's fresh path
+    // must not serialize N co-runners' memo work into each other's
+    // self-time: flock waits count as self-time, the G-824 lesson).
+    if !stage_pin_fresh(&file, &sidecar) {
         let _ = std::fs::create_dir_all(&dir);
-        // G-825: the .part-<pid> temp file is cleaned in a finally —
-        // a failed fetch used to leave it behind in the pin dir.
-        let script = r#"
+        // G-915 (pin2): the MUTATING stage under ONE flock — one
+        // process fetches, validates and records while the co-runners
+        // that arrived at the same stale pin WAIT here and then
+        // verify: their re-check (under the lock) sees the COMPLETED
+        // body→sidecar pair — never a new body still carrying the old
+        // sidecar, never a second fetch (the unfixed fetch stampede:
+        // up to 22 processes each fetched and os.replace'd the same
+        // body, each hashing ~0.5 s before the new sidecar landed).
+        let _guard = stage_flock(&dir);
+        if !stage_pin_fresh(&file, &sidecar) {
+            // G-825: the .part-<pid> temp file is cleaned in a finally —
+            // a failed fetch used to leave it behind in the pin dir.
+            let script = r#"
 import os, shutil, sys, urllib.request
 url, dest = sys.argv[1], sys.argv[2]
 tmp = os.path.join(os.path.dirname(dest), "api.json.part-{}".format(os.getpid()))
@@ -2944,35 +2998,112 @@ finally:
     if os.path.exists(tmp):
         os.remove(tmp)
 "#;
-        let fetched = std::process::Command::new("python3")
-            .arg("-c")
-            .arg(script)
-            .arg("https://models.opencode.ai/api.json")
-            .arg(&file)
-            .output();
-        match fetched {
-            Ok(status) if status.status.success() => {}
-            other => {
-                let reason = format!(
-                    "fetch unavailable; stderr: {}",
-                    other
-                        .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
-                        .unwrap_or_default()
-                );
-                eprintln!(
-                    "[G-799] catalog pin: {reason} — passing no switches (today's live-fetch \
-                     behavior)"
-                );
-                record_catalog_fallback(&reason);
-                return None;
+            let fetched = std::process::Command::new("python3")
+                .arg("-c")
+                .arg(script)
+                .arg("https://models.opencode.ai/api.json")
+                .arg(&file)
+                .output();
+            match fetched {
+                Ok(status) if status.status.success() => {}
+                other => {
+                    let reason = format!(
+                        "fetch unavailable; stderr: {}",
+                        other
+                            .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
+                            .unwrap_or_default()
+                    );
+                    eprintln!(
+                        "[G-799] catalog pin: {reason} — passing no switches (today's live-fetch \
+                         behavior)"
+                    );
+                    record_catalog_fallback(&reason);
+                    return None;
+                }
             }
         }
+        // Read, validate and record under the SAME guard (the fetcher's
+        // body→sidecar pair lands complete before any waiter re-checks).
+        stage_verify_and_record(&file, &sidecar, true);
+        return Some(file);
     }
-    // G-825: stage-time validation — the JSON-object parse and the
-    // size floor. A bad body FAILS the rig (never a silent
-    // fallback: the two ends would boot on different embedded
-    // catalogs with no red and no trace in any export).
-    let bytes = std::fs::read(&file)
+    // The FRESH path: the pure verify (read, parse, memo digest) runs
+    // UNLOCKED — N co-runners at a fresh pin never serialize their
+    // per-process memo work into each other's self-time; the record
+    // takes the flock only for the skip-or-atomic-write.
+    stage_verify_and_record(&file, &sidecar, false);
+    Some(file)
+}
+
+/// G-825/G-915 (pin2) — the pin's freshness: the mtime window AND a
+/// sidecar the body still matches. The verify's digest rides the
+/// identity memo (G-902) — the process's first hash of the body
+/// happens here.
+fn stage_pin_fresh(file: &Path, sidecar: &Path) -> bool {
+    let mtime_fresh = file
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|mtime| mtime.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_hours(24));
+    mtime_fresh && verify_catalog_digest(file, sidecar).is_ok()
+}
+
+/// G-915 (pin2) — the STAGE flock: the lock file is
+/// `api.json.stage.lock` IN the pin dir. One process holds it across
+/// the mutating stage (the fetch and the record — the sidecar write
+/// below); the co-runners that arrived at a stale pin wait and then
+/// verify. The lock deliberately does NOT cover the fresh path's pure
+/// verify work (read + parse + the memo's first hash): serializing
+/// that would push every co-runner's wait into its self-time (the
+/// G-824 lesson) and redden the timing acceptances G-916/G-921 carry.
+fn stage_flock(dir: &Path) -> File {
+    let path = dir.join("api.json.stage.lock");
+    let file = File::create(&path)
+        .unwrap_or_else(|e| panic!("G-915: open the stage lock {}: {e}", path.display()));
+    unsafe {
+        assert_eq!(libc::flock(file.as_raw_fd(), libc::LOCK_EX), 0, "flock {}", path.display());
+    }
+    file
+}
+
+/// G-915 (pin2) — record the sidecar ATOMICALLY: write-temp + rename.
+/// The old `std::fs::write` truncated the sidecar in place — a reader
+/// in the O_TRUNC→write window saw an EMPTY sidecar and refused a
+/// HEALTHY pin (the 1-in-88 rig2b riders shape and stab2's 4-of-40
+/// four-way starts, both at the use-time check). The write is SKIPPED
+/// when the text is unchanged — the pin's sidecar mtime stays put
+/// while the body is unchanged (the entry's evidence: an api.json
+/// dated hours before its own sidecar, rewritten by every
+/// closure-chain process). The caller holds the stage flock.
+fn record_sidecar_atomic(sidecar: &Path, text: &str) {
+    if std::fs::read_to_string(sidecar).ok().as_deref() == Some(text) {
+        return;
+    }
+    let tmp = PathBuf::from(format!("{}.part-{}", sidecar.display(), std::process::id()));
+    if let Err(error) = std::fs::write(&tmp, text) {
+        let _ = std::fs::remove_file(&tmp);
+        panic!("G-915: write the sidecar temp {}: {error}", tmp.display());
+    }
+    if let Err(error) = std::fs::rename(&tmp, sidecar) {
+        let _ = std::fs::remove_file(&tmp);
+        panic!("G-915: rename the sidecar into {}: {error}", sidecar.display());
+    }
+}
+
+/// G-825/G-921/G-915 (pin2) — the stage's verify-and-record tail,
+/// shared by both paths: read the body, run the stage-time validation
+/// (the JSON-object parse and the size floor — a bad body FAILS the
+/// rig, never a silent fallback: the two ends would boot on different
+/// embedded catalogs with no red and no trace in any export), take the
+/// digest THROUGH the identity memo (G-921: the freshness check's
+/// verify already computed it — the stage's own raw `sha256_hex` was a
+/// SECOND hash of the same 6.6 MB bytes per process), then record the
+/// sidecar and the pin-state line. `record_locked`: the caller already
+/// holds the stage flock (the mutating path); otherwise the record
+/// takes it for the skip-or-atomic-write.
+fn stage_verify_and_record(file: &Path, sidecar: &Path, record_locked: bool) {
+    let bytes = std::fs::read(file)
         .unwrap_or_else(|e| panic!("G-825: read the staged catalog {}: {e}", file.display()));
     if let Err(reason) = validate_catalog_body(&bytes) {
         panic!(
@@ -2981,13 +3112,19 @@ finally:
             sha256_hex(&bytes)
         );
     }
-    let digest = sha256_hex(&bytes);
-    std::fs::write(&sidecar, format!("{digest}\n"))
-        .unwrap_or_else(|e| panic!("G-825: write the sidecar {}: {e}", sidecar.display()));
+    let digest = pinned_file_digest(file)
+        .unwrap_or_else(|| panic!("G-825: hash the staged catalog {}: unreadable", file.display()));
+    let text = format!("{digest}\n");
+    if record_locked {
+        record_sidecar_atomic(sidecar, &text);
+    } else {
+        let dir = sidecar.parent().expect("the sidecar's pin dir").to_path_buf();
+        let _guard = stage_flock(&dir);
+        record_sidecar_atomic(sidecar, &text);
+    }
     let size = bytes.len();
     eprintln!("[G-799] catalog pin: {size} bytes, sha256 {digest} ({})", file.display());
-    record_catalog_pin(&file, size, &digest);
-    Some(file)
+    record_catalog_pin(file, size, &digest);
 }
 
 /// Verify the ref tree + runtime contract, then stage the runtime copy
@@ -3056,6 +3193,16 @@ pub fn ref_stage(sandbox: &Sandbox) -> RefStage {
             if candidate.is_file() {
                 std::fs::copy(&candidate, &staged_rg).unwrap_or_else(|e| panic!("stage rg: {e}"));
                 set_exec_bit(&staged_rg);
+                // G-921 (pin2): the staged copy INHERITS its source's
+                // verified digest — the bytes were just copied, so the
+                // copy's own identity is entered with the source's
+                // digest (for the pin: the memo value `pinned_rg()`
+                // already verified against the digest table). The
+                // per-rig resolutions below are then memo hits, not
+                // two more 5.4 MB hashes.
+                if let Some(digest) = pinned_file_digest(&candidate) {
+                    remember_pinned_digest(&staged_rg, &digest);
+                }
                 staged = true;
                 break;
             }
@@ -7390,6 +7537,414 @@ mod rig2_unit_tests {
             text.contains("[install]") && text.contains("auto = \"disable\""),
             "G-896: the bunfig must carry [install] auto = \"disable\" (Bun's runtime \
              auto-install prints its progress frame under CI=1) — got:\n{text}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// G-915 / G-916 / G-921 (pin2) — the catalog pin's sidecar made atomic,
+// the pin memo's key completed, the remaining hashes through the memo
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod pin2_unit_tests {
+    use super::*;
+
+    /// Remove a fixture root even when a leg below asserts (the
+    /// rig2-module shape — through `remove_tree`).
+    struct Sweep(PathBuf);
+    impl Drop for Sweep {
+        fn drop(&mut self) {
+            let _ = remove_tree(&self.0);
+        }
+    }
+
+    /// Save/restore an env knob around a leg (the rig2-module shape).
+    struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+    impl EnvGuard {
+        fn arm(name: &'static str, value: Option<&str>) -> Self {
+            let saved = std::env::var_os(name);
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+            Self(name, saved)
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.1.take() {
+                Some(value) => std::env::set_var(self.0, value),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    /// Set a file's mtime (the rig1-module `set_mtime` shape — no
+    /// test-only crate dep, libc is already linked). `utimes` carries
+    /// MICROSECOND precision: a value written through it is restored
+    /// EXACTLY by a second call with the same `timeval` — the
+    /// mtime-restored tamper leg below depends on that exactness.
+    fn set_mtime(path: &Path, at: std::time::SystemTime) {
+        let since = at.duration_since(std::time::UNIX_EPOCH).expect("mtime after the epoch");
+        let tv = libc::timeval {
+            tv_sec: since.as_secs().cast_signed(),
+            tv_usec: i64::from(since.subsec_micros()),
+        };
+        let times = [tv, tv];
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes().to_vec())
+            .expect("fixture path nul");
+        unsafe {
+            assert_eq!(libc::utimes(c.as_ptr(), times.as_ptr()), 0, "utimes {}", path.display());
+        }
+    }
+
+    /// A hand-staged pin fixture (the `g825_fixture` shape): a body plus
+    /// its matching sidecar, both fresh — hermetic (the stage judges the
+    /// pin fresh, no fetch).
+    fn pin2_fixture(tag: &str, body: &[u8]) -> (PathBuf, Sweep) {
+        let pin_dir =
+            Path::new("/tmp/opencode").join(format!("t9-pin2{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pin_dir);
+        std::fs::create_dir_all(&pin_dir).expect("pin dir");
+        let file = pin_dir.join("api.json");
+        std::fs::write(&file, body).expect("fixture body");
+        std::fs::write(file.with_extension("json.sha256"), format!("{}\n", sha256_hex(body)))
+            .expect("fixture sidecar");
+        (pin_dir.clone(), Sweep(pin_dir))
+    }
+
+    /// A valid JSON-object body above the size floor, small enough that
+    /// a stager loops fast (every iteration ends in one sidecar write on
+    /// the unfixed tree).
+    fn stress_body(pad: char) -> Vec<u8> {
+        format!("{{\"providers\": {{\"a\": {{}}}}, \"pad\": \"{}\"}}", pad.to_string().repeat(1100))
+            .into_bytes()
+    }
+
+    // -- G-915: the sidecar write is atomic under concurrent stagers ------
+
+    /// G-915 — the stress marker: set in the re-exec children the stress
+    /// leg spawns below (the nonroot re-exec marker's shape); the body
+    /// keys on it to run the STAGER loop directly instead of the parent
+    /// orchestration (never a second generation of children).
+    const STRESS_MARKER: &str = "T9_PIN2_STRESS_CHILD";
+
+    /// G-915 — the stress window (ms): the parent's 16 reader threads
+    /// and 2 in-parent stager threads run for this long; the children
+    /// stage a little past it so the writes cover the whole read window.
+    const STRESS_MS: u64 = 1500;
+
+    /// G-915 — one stager child's report: its pid, the (iterations,
+    /// panics) counts from its result file, and whether it exited
+    /// cleanly inside the wait bound.
+    struct StagerChild {
+        pid: u32,
+        counts: Option<(u32, u32)>,
+        clean: bool,
+    }
+
+    /// G-915 — the re-exec child's body: stage in a tight loop against
+    /// the inherited pin dir until the deadline, then report the
+    /// iteration and panic counts in a result file (the parent asserts
+    /// the body ran — a stale derived name matches ZERO tests, exits 0
+    /// and writes NO file: the G-913 lesson).
+    fn g915_stress_child_body() {
+        let pin_dir =
+            PathBuf::from(std::env::var("T9_MODELS_PIN_DIR").expect("the stress child's pin dir"));
+        let deadline = Instant::now() + Duration::from_millis(STRESS_MS + 500);
+        let mut iterations = 0u32;
+        let mut panics = 0u32;
+        while Instant::now() < deadline {
+            if std::panic::catch_unwind(stage_models_catalog).is_ok() {
+                iterations += 1;
+            } else {
+                panics += 1;
+            }
+        }
+        std::fs::write(
+            pin_dir.join(format!("stress-child-{}.done", std::process::id())),
+            format!("{iterations} {panics}"),
+        )
+        .expect("the stress child's result file");
+    }
+
+    /// G-915 — spawn the stager children: this binary re-executed with
+    /// `--exact` on the derived libtest name (the nonroot mechanism's
+    /// derivation — the harness is #[path]-included under a different
+    /// module path by every realchain binary, so the name is derived,
+    /// not hand-written). Output nulled (each stage call logs a pin
+    /// line; the body's proof is the RESULT FILE, not the banners), and
+    /// PR_SET_PDEATHSIG so a killed parent takes the children down (the
+    /// lane-hygiene rule — no orphaned re-exec children).
+    fn g915_spawn_stagers(exe: &Path, derived: &str, count: usize) -> Vec<Child> {
+        let mut children = Vec::new();
+        for _ in 0..count {
+            let mut cmd = Command::new(exe);
+            cmd.arg("--exact")
+                .arg(derived)
+                .env(STRESS_MARKER, "1")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            arm_pdeathsig(&mut cmd);
+            children.push(cmd.spawn().expect("spawn the stress stager child"));
+        }
+        children
+    }
+
+    /// G-915 — wait the stager children out: a BOUNDED wait (60 s — the
+    /// body runs ~2 s), the kill through OUR OWN handle on expiry, the
+    /// re-read of each child's result file.
+    fn g915_wait_stagers(children: Vec<Child>, pin_dir: &Path) -> Vec<StagerChild> {
+        let mut results = Vec::new();
+        for mut child in children {
+            let pid = child.id();
+            let limit = Instant::now() + Duration::from_secs(60);
+            let mut timed_out = false;
+            let status = loop {
+                if let Some(exit) = child.try_wait().expect("try_wait the stress stager child") {
+                    break exit;
+                }
+                if Instant::now() >= limit {
+                    let _ = child.kill();
+                    timed_out = true;
+                    break child.wait().expect("reap the killed stress stager child");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let counts = std::fs::read_to_string(pin_dir.join(format!("stress-child-{pid}.done")))
+                .ok()
+                .and_then(|text| {
+                    let mut parts = text.split_whitespace();
+                    let iterations = parts.next()?.parse::<u32>().ok()?;
+                    let panics = parts.next()?.parse::<u32>().ok()?;
+                    Some((iterations, panics))
+                });
+            results.push(StagerChild { pid, counts, clean: status.success() && !timed_out });
+        }
+        results
+    }
+
+    /// G-915 — the stress leg: 16 reader THREADS looping
+    /// `verify_catalog_digest` while N=4 stager PROCESSES (re-exec
+    /// children of this binary, their output nulled) plus 2 in-parent
+    /// stager threads stage against ONE pin dir. On the unfixed tree
+    /// every stage call ends in `std::fs::write(&sidecar, …)` — an
+    /// O_TRUNC-then-write — so a reader landing in the window sees an
+    /// EMPTY sidecar and refuses a HEALTHY pin (the observed shapes: the
+    /// 1-in-88 rig2b riders run — `oc-tui-20261201-193123-rig2b-riders.log`
+    /// — and stab2's 4-of-40 four-way starts at the use-time check).
+    /// After the fix (write-temp + rename, the write SKIPPED when the
+    /// text is unchanged, the fetch under the stage flock) there is no
+    /// window at all: zero refusals, deterministically.
+    #[test]
+    fn g915_stage_sidecar_write_is_atomic_under_concurrent_stagers() {
+        if std::env::var_os(STRESS_MARKER).is_some() {
+            g915_stress_child_body();
+            return;
+        }
+        // The parent orchestration.
+        let (pin_dir, _sweep) = pin2_fixture("stress", &stress_body('s'));
+        let file = pin_dir.join("api.json");
+        let sidecar = file.with_extension("json.sha256");
+        let _pin = EnvGuard::arm("T9_MODELS_PIN_DIR", Some(pin_dir.to_str().unwrap()));
+        let _proxy = EnvGuard::arm("https_proxy", Some("http://127.0.0.1:1"));
+        let module = module_path!();
+        let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+        let derived =
+            format!("{module}::g915_stage_sidecar_write_is_atomic_under_concurrent_stagers");
+        let exe = std::env::current_exe().expect("the test binary path");
+        let children = g915_spawn_stagers(&exe, &derived, 4);
+        // 16 reader threads + 2 in-parent stager threads.
+        let refusals: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let reads = Arc::new(Mutex::new(0u64));
+        let deadline = Instant::now() + Duration::from_millis(STRESS_MS);
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let (file, sidecar) = (file.clone(), sidecar.clone());
+            let (refusals, reads) = (refusals.clone(), reads.clone());
+            handles.push(std::thread::spawn(move || {
+                let mut count = 0u64;
+                while Instant::now() < deadline {
+                    if let Err(message) = verify_catalog_digest(&file, &sidecar) {
+                        refusals.lock().expect("the refusals list").push(message);
+                    }
+                    count += 1;
+                }
+                *reads.lock().expect("the read count") += count;
+            }));
+        }
+        for _ in 0..2 {
+            handles.push(std::thread::spawn(|| {
+                // A bounded iteration count, not a duration: each stage
+                // call logs one pin line into THIS process's captured
+                // output — thousands of iterations would bury it.
+                for _ in 0..200 {
+                    let _ = std::panic::catch_unwind(stage_models_catalog);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("the stress thread");
+        }
+        let child_results = g915_wait_stagers(children, &pin_dir);
+        // The verdict.
+        let total_reads = *reads.lock().expect("the read count");
+        assert!(
+            total_reads >= 1_000,
+            "G-915: the stress leg must do real reader work (only {total_reads} verify calls \
+             landed inside the window)"
+        );
+        let refusals = refusals.lock().expect("the refusals list");
+        assert!(
+            refusals.is_empty(),
+            "G-915: a HEALTHY pin was refused under concurrent staging — {} refusal(s) in \
+             {total_reads} verify calls; the first: {:?} (the stab2 four-way shape: a reader \
+             landed in the sidecar's truncate-then-write window); stagers: {:?}",
+            refusals.len(),
+            refusals.first(),
+            child_results
+                .iter()
+                .map(|child| (child.pid, child.counts, child.clean))
+                .collect::<Vec<_>>()
+        );
+        for child in &child_results {
+            let Some((iterations, panics)) = child.counts else {
+                panic!(
+                    "G-915: the stress stager child {} never ran its body (no result file; \
+                     clean exit {}) — the derived libtest name is stale",
+                    child.pid, child.clean
+                );
+            };
+            assert!(
+                iterations >= 1,
+                "G-915: the stress stager child {} staged zero times",
+                child.pid
+            );
+            assert_eq!(
+                panics, 0,
+                "G-915: the stress stager child {} panicked {panics} time(s) staging a HEALTHY \
+                 pin",
+                child.pid
+            );
+            assert!(
+                child.clean,
+                "G-915: the stress stager child {} did not exit cleanly",
+                child.pid
+            );
+        }
+    }
+
+    /// G-915 — the sidecar's mtime is STILL when the body is unchanged:
+    /// the record step must SKIP the write when the text is unchanged
+    /// (the unfixed stage rewrote the sidecar on EVERY process's stage —
+    /// the entry's evidence: an api.json dated hours before its own
+    /// sidecar, rewritten by every closure-chain process). RED on the
+    /// unfixed tree: the second stage's rewrite moves the mtime across
+    /// a deliberate 40 ms gap.
+    #[test]
+    fn g915_sidecar_mtime_still_when_the_body_is_unchanged() {
+        let (pin_dir, _sweep) = pin2_fixture("mtime", &stress_body('t'));
+        let _pin = EnvGuard::arm("T9_MODELS_PIN_DIR", Some(pin_dir.to_str().unwrap()));
+        let _proxy = EnvGuard::arm("https_proxy", Some("http://127.0.0.1:1"));
+        let sidecar = pin_dir.join("api.json.sha256");
+        assert!(stage_models_catalog().is_some(), "the fixture stages");
+        let first = std::fs::metadata(&sidecar)
+            .expect("the sidecar")
+            .modified()
+            .expect("the sidecar's mtime");
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(stage_models_catalog().is_some(), "the unchanged body stages again");
+        let second = std::fs::metadata(&sidecar)
+            .expect("the sidecar")
+            .modified()
+            .expect("the sidecar's mtime");
+        assert_eq!(
+            first, second,
+            "G-915: the sidecar must not be rewritten when the body is unchanged (its mtime \
+             moved across a 40 ms gap — the record step must skip the unchanged text)"
+        );
+    }
+
+    // -- G-916: the memo key's inode ---------------------------------------
+
+    /// G-916 — a sidecar that mismatches an UNCHANGED body is refused:
+    /// the body file (and the memo's remembered digest for its
+    /// identity) is untouched, the sidecar's text is the attacker's —
+    /// the expected value is still compared on EVERY call. The coverage
+    /// the entry names as missing (the existing legs tamper the BODY or
+    /// use fresh paths; none writes a sidecar that mismatches an
+    /// unchanged body).
+    #[test]
+    fn g916_sidecar_swap_with_unchanged_body_refuses() {
+        let (pin_dir, _sweep) = pin2_fixture("swap", &stress_body('u'));
+        let file = pin_dir.join("api.json");
+        let sidecar = file.with_extension("json.sha256");
+        assert!(
+            verify_catalog_digest(&file, &sidecar).is_ok(),
+            "the fixture verifies clean (the memo primes the body's identity)"
+        );
+        // The swap: the SIDECAR's text replaced — the body file untouched.
+        std::fs::write(&sidecar, format!("{}\n", "0".repeat(64))).expect("swap the sidecar");
+        let message = verify_catalog_digest(&file, &sidecar)
+            .expect_err("G-916: a swapped sidecar must be refused against the UNCHANGED body");
+        assert!(
+            message.contains("does not match its sidecar digest"),
+            "G-916: the refusal must name the mismatch — {message}"
+        );
+    }
+
+    /// G-916 — a same-length, mtime-restored tamper of the BODY: the
+    /// rename swap moves ONLY the inode (the length and the mtime are
+    /// held equal — the mtime restored through `utimes`, exactly). The
+    /// unfixed memo key (path, length, mtime) sees NO identity change
+    /// and returns the REMEMBERED digest for the swapped bytes: the
+    /// verification PASSES — a wrong verdict. The inode in the key (the
+    /// fix) re-hashes and refuses. RED on the unfixed tree — the wrong
+    /// verdict the PROVE FIRST clause words.
+    #[test]
+    fn g916_same_length_mtime_restored_tamper_refuses() {
+        let (pin_dir, _sweep) = pin2_fixture("samelength", &stress_body('m'));
+        let file = pin_dir.join("api.json");
+        let sidecar = file.with_extension("json.sha256");
+        assert!(
+            verify_catalog_digest(&file, &sidecar).is_ok(),
+            "the fixture verifies clean (the memo primes the body's identity)"
+        );
+        // A µs-aligned mtime: the fixture's own write carries
+        // nanoseconds `utimes` cannot restore exactly — pin it first so
+        // the restore below is byte-exact (a whole-second timestamp:
+        // `tv_sec` alone, exactly representable both ways).
+        let pinned = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_600);
+        set_mtime(&file, pinned);
+        assert!(
+            verify_catalog_digest(&file, &sidecar).is_ok(),
+            "the µs-aligned fixture still verifies clean"
+        );
+        // The tamper: a same-length body (the pad char flipped),
+        // swapped in by rename — a NEW inode, the fetch's own
+        // os.replace shape — with the mtime restored exactly.
+        let swapped = pin_dir.join("api.json.swapped");
+        std::fs::write(&swapped, stress_body('n')).expect("write the swapped body");
+        assert_eq!(
+            std::fs::metadata(&swapped).expect("the swapped body").len(),
+            std::fs::metadata(&file).expect("the original body").len(),
+            "the tamper keeps the body's length"
+        );
+        std::fs::rename(&swapped, &file).expect("swap the body in");
+        set_mtime(&file, pinned);
+        assert_eq!(
+            std::fs::metadata(&file).expect("the swapped body").modified().expect("mtime"),
+            pinned,
+            "the mtime is restored exactly"
+        );
+        // The refusal: the identity moved (the inode), the digest is
+        // re-hashed, the sidecar no longer matches.
+        let verdict = verify_catalog_digest(&file, &sidecar);
+        assert!(
+            verdict.is_err(),
+            "G-916: the same-length, mtime-restored swap must refuse (the inode in the memo \
+             key is what refuses it) — got {verdict:?}"
         );
     }
 }
