@@ -3600,7 +3600,7 @@ fn copy_tree_readonly(source: &Path, target: &Path, writable: bool) {
     if meta.file_type().is_symlink() {
         let dest = std::fs::read_link(source)
             .unwrap_or_else(|e| panic!("read link {}: {e}", source.display()));
-        std::fs::symlink(&dest, target).unwrap_or_else(|e| {
+        std::os::unix::fs::symlink(&dest, target).unwrap_or_else(|e| {
             panic!("stage link {} -> {}: {e}", target.display(), dest.display())
         });
         return;
@@ -3739,15 +3739,19 @@ fn remove_tree(path: &Path) -> std::io::Result<()> {
         let own = std::fs::remove_dir(path);
         match (first_child, own) {
             (None, result) => result,
-            (Some((child, error)), own_error) => Err(std::io::Error::new(
-                error.kind(),
-                format!(
-                    "remove_tree {}: the first child {} could not be removed ({error}); \
-                     remove_dir: {own_error}",
-                    path.display(),
-                    child.display()
-                ),
-            )),
+            (Some((child, error)), own_error) => {
+                let own_text =
+                    own_error.map_or_else(|own| own.to_string(), |()| "ok".to_owned());
+                Err(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "remove_tree {}: the first child {} could not be removed ({error}); \
+                         remove_dir: {own_text}",
+                        path.display(),
+                        child.display()
+                    ),
+                ))
+            }
         }
     } else {
         use std::os::unix::fs::PermissionsExt;
@@ -6525,9 +6529,11 @@ mod rig2_unit_tests {
                 Ok(None) => {
                     if std::time::Instant::now() > deadline {
                         let _ = child.kill();
-                        let status = child.wait().expect("reap the killed re-exec child");
-                        let stdout = String::from_utf8_lossy(&out_handle.join().unwrap_or_default());
-                        let stderr = String::from_utf8_lossy(&err_handle.join().unwrap_or_default());
+                        let _reaped = child.wait().expect("reap the killed re-exec child");
+                        let stdout = String::from_utf8_lossy(&out_handle.join().unwrap_or_default())
+                            .into_owned();
+                        let stderr = String::from_utf8_lossy(&err_handle.join().unwrap_or_default())
+                            .into_owned();
                         sweep_sandboxes_for(pid);
                         panic!(
                             "G-914: the re-exec child of {name} (pid {pid}) did not finish \
@@ -6873,29 +6879,51 @@ mod rig2_unit_tests {
     /// old code swept the HOME only after a successful wait, and the
     /// child's roots never — `sandbox_registry_sweep` keys on the
     /// PARENT's pid).
+    /// G-914 PROVE — the child's forced panic body (a separate fn so the
+    /// re-exec child can run it through the helper WITHOUT a catch: the
+    /// child's own libtest result — `1 failed` — is exactly what the
+    /// parent classifies on).
+    fn g914_forced_child_panic() {
+        let _sb = sandbox("g914p", 0);
+        panic!(
+            "G-914 FORCED CHILD PANIC: the parent's red must quote THIS line, never the \
+             hard-coded chmod diagnosis"
+        );
+    }
+
     #[test]
     fn g914_child_failure_names_the_cause_and_sweeps() {
+        if std::env::var_os(NONROOT_MARKER).is_some() {
+            // The re-exec child: the body's panic must FLY — the child's
+            // own libtest result (`1 failed`) is what the parent
+            // classifies on.
+            nonroot_body_or_reexec("g914_child_failure_names_the_cause_and_sweeps", g914_forced_child_panic);
+            return;
+        }
+        if unsafe { libc::getuid() } != 0 {
+            eprintln!(
+                "G-914 prove (child failure): the parent classification only exists in the \
+                 root re-exec branch — this process is unprivileged (the CI runner shape); \
+                 skipped"
+            );
+            return;
+        }
+        // Pre-clean any stale root a prior (unfixed-tree) run of this leg
+        // leaked: the leak assertion below must see only THIS run's
+        // child roots. Best-effort (a foreign-uid leftover is reported,
+        // not fatal — the parent runs as root and clears).
+        if let Ok(entries) = std::fs::read_dir("/tmp/opencode") {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().contains("-g914p") {
+                    if let Err(error) = remove_tree(&entry.path()) {
+                        eprintln!("[G-914] pre-clean of {} failed: {error}", entry.path().display());
+                    }
+                }
+            }
+        }
         let home = Path::new("/tmp/opencode").join(format!("t9-rig2b-home-{}", std::process::id()));
         let outcome = std::panic::catch_unwind(|| {
-            nonroot_body_or_reexec("g914_child_failure_names_the_cause_and_sweeps", || {
-                // The marker is set ONLY on this leg's re-exec child (uid
-                // 65534): the child creates a sandbox root and panics —
-                // the parent must red quoting THIS panic and sweep both
-                // the HOME fixture and the child's roots. The
-                // unprivileged direct branch (the CI runner) has no
-                // parent classification to prove: it just reports.
-                if std::env::var_os(NONROOT_MARKER).is_some() {
-                    let _sb = sandbox("g914p", 0);
-                    panic!(
-                        "G-914 FORCED CHILD PANIC: the parent's red must quote THIS line, never \
-                         the hard-coded chmod diagnosis"
-                    );
-                }
-                eprintln!(
-                    "G-914 prove: the unprivileged branch runs the body directly — nothing to \
-                     prove here"
-                );
-            });
+            nonroot_body_or_reexec("g914_child_failure_names_the_cause_and_sweeps", g914_forced_child_panic)
         });
         let text = panic_text(
             outcome.expect_err("G-914: the forced child panic must redden the parent"),
@@ -6915,7 +6943,7 @@ mod rig2_unit_tests {
         );
         // The red child's sandbox root (`t9w1-<child-pid>-g914p*`): the tag
         // is this leg's alone — nothing may carry it after the red (a
-        // nobody-owned 0555-staged root no parent sweep cleared).
+        // nobody-owned root no parent sweep used to clear).
         let leaked: Vec<String> = std::fs::read_dir("/tmp/opencode")
             .map(|entries| {
                 entries
