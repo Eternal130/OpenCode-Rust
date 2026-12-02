@@ -3143,10 +3143,7 @@ pub fn ref_stage(sandbox: &Sandbox) -> RefStage {
 fn write_ref_bunfig(project: &Path, preload: &Path) {
     std::fs::write(
         project.join("bunfig.toml"),
-        format!(
-            "preload = [\"{}\"]\n\n[install]\nauto = \"disable\"\n",
-            preload.display()
-        ),
+        format!("preload = [\"{}\"]\n\n[install]\nauto = \"disable\"\n", preload.display()),
     )
     .expect("write bunfig");
 }
@@ -3740,8 +3737,7 @@ fn remove_tree(path: &Path) -> std::io::Result<()> {
         match (first_child, own) {
             (None, result) => result,
             (Some((child, error)), own_error) => {
-                let own_text =
-                    own_error.map_or_else(|own| own.to_string(), |()| "ok".to_owned());
+                let own_text = own_error.map_or_else(|own| own.to_string(), |()| "ok".to_owned());
                 Err(std::io::Error::new(
                     error.kind(),
                     format!(
@@ -5732,9 +5728,8 @@ mod rig1_unit_tests {
             saved_canary,
         };
         std::fs::write(&sb_root, b"g919 plant").expect("plant the failing sandbox root");
-        let outcome = std::panic::catch_unwind(
-            g799_catalog_switches_reach_both_ends_and_no_inherited_key,
-        );
+        let outcome =
+            std::panic::catch_unwind(g799_catalog_switches_reach_both_ends_and_no_inherited_key);
         assert!(
             outcome.is_err(),
             "G-919: the planted sandbox-root collision must redden g799 (a green instead — the \
@@ -6447,6 +6442,60 @@ mod rig2_unit_tests {
     /// the wait is BOUNDED (240 s — the slowest wrapped leg runs in
     /// ~60 s), and the parent sweeps the child's `t9w1-<child-pid>-*`
     /// roots after the wait.
+    /// G-914 (rig2c) — the BOUNDED wait + output drain for the re-exec
+    /// child: a hung child used to block the parent forever (the piped
+    /// `wait_with_output` never EOFs). On expiry (240 s — the slowest
+    /// wrapped leg runs in ~60 s) the child is killed through our own
+    /// handle and the red carries everything collected so far.
+    fn nonroot_wait_child(
+        mut child: std::process::Child,
+        name: &str,
+    ) -> (std::process::ExitStatus, String, String) {
+        let pid = child.id();
+        let stdout_pipe = child.stdout.take().expect("the child stdout pipe");
+        let stderr_pipe = child.stderr.take().expect("the child stderr pipe");
+        use std::io::Read;
+        fn drain<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        }
+        let out_handle = drain(stdout_pipe);
+        let err_handle = drain(stderr_pipe);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if std::time::Instant::now() > deadline {
+                        let _ = child.kill();
+                        let _reaped = child.wait().expect("reap the killed re-exec child");
+                        let stdout =
+                            String::from_utf8_lossy(&out_handle.join().unwrap_or_default())
+                                .into_owned();
+                        let stderr =
+                            String::from_utf8_lossy(&err_handle.join().unwrap_or_default())
+                                .into_owned();
+                        // the killed child's roots are swept before the red
+                        sweep_sandboxes_for(pid);
+                        panic!(
+                            "G-914: the re-exec child of {name} (pid {pid}) did not finish \
+                             within 240 s — killed through our own handle\n--- child stdout \
+                             ---\n{stdout}\n--- child stderr ---\n{stderr}"
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => panic!("G-914: try_wait on the re-exec child {pid}: {error}"),
+            }
+        };
+        let stdout = String::from_utf8_lossy(&out_handle.join().unwrap_or_default()).into_owned();
+        let stderr = String::from_utf8_lossy(&err_handle.join().unwrap_or_default()).into_owned();
+        (status, stdout, stderr)
+    }
+
     fn nonroot_body_or_reexec(name: &str, body: impl FnOnce()) {
         if std::env::var_os(NONROOT_MARKER).is_some() {
             // The re-exec child: the body runs here, as the uid setpriv chose.
@@ -6491,7 +6540,7 @@ mod rig2_unit_tests {
         // async-worker caveat documented on `arm_pdeathsig` does not
         // apply — a killed parent no longer strands the re-exec child).
         arm_pdeathsig(&mut cmd);
-        let mut child = match cmd.spawn() {
+        let child = match cmd.spawn() {
             Ok(child) => child,
             Err(error) => {
                 // G-914: a spawn failure is an ENVIRONMENT problem (a
@@ -6506,52 +6555,10 @@ mod rig2_unit_tests {
             }
         };
         let pid = child.id();
-        // G-914: the wait is BOUNDED — a hung child used to block the
-        // parent forever (the piped wait never EOFs). On expiry the child
-        // is killed through our own handle and the red carries everything
-        // collected so far.
-        let stdout_pipe = child.stdout.take().expect("the child stdout pipe");
-        let stderr_pipe = child.stderr.take().expect("the child stderr pipe");
-        use std::io::Read;
-        fn drain<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
-                buf
-            })
-        }
-        let out_handle = drain(stdout_pipe);
-        let err_handle = drain(stderr_pipe);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    if std::time::Instant::now() > deadline {
-                        let _ = child.kill();
-                        let _reaped = child.wait().expect("reap the killed re-exec child");
-                        let stdout = String::from_utf8_lossy(&out_handle.join().unwrap_or_default())
-                            .into_owned();
-                        let stderr = String::from_utf8_lossy(&err_handle.join().unwrap_or_default())
-                            .into_owned();
-                        sweep_sandboxes_for(pid);
-                        panic!(
-                            "G-914: the re-exec child of {name} (pid {pid}) did not finish \
-                             within 240 s — killed through our own handle\n--- child stdout \
-                             ---\n{stdout}\n--- child stderr ---\n{stderr}"
-                        );
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(error) => panic!("G-914: try_wait on the re-exec child {pid}: {error}"),
-            }
-        };
-        let stdout = String::from_utf8_lossy(&out_handle.join().unwrap_or_default()).into_owned();
-        let stderr = String::from_utf8_lossy(&err_handle.join().unwrap_or_default()).into_owned();
+        let (status, stdout, stderr) = nonroot_wait_child(child, name);
         println!(
-            "G-904 nonroot re-exec: child pid {pid}, status {status:?}\n--- child stdout ---\n{}\n--- \
-             child stderr ---\n{}",
-            stdout, stderr
+            "G-904 nonroot re-exec: child pid {pid}, status {status:?}\n--- child stdout \
+             ---\n{stdout}\n--- child stderr ---\n{stderr}"
         );
         // G-914: the child's sandbox roots (`t9w1-<child-pid>-*`) are
         // swept by the PARENT after the wait — a red child exits through
@@ -6787,7 +6794,7 @@ mod rig2_unit_tests {
     // -- rig2c — the PROVE-FIRST legs (G-913, G-914, G-917, G-918) --------
 
     /// The caught panic's message (the legs below assert on it).
-    fn panic_text(error: Box<dyn std::any::Any + Send>) -> String {
+    fn panic_text(error: &(dyn std::any::Any + Send)) -> String {
         if let Some(text) = error.downcast_ref::<&str>() {
             (*text).to_owned()
         } else if let Some(text) = error.downcast_ref::<String>() {
@@ -6827,7 +6834,7 @@ mod rig2_unit_tests {
             "G-913: a ZERO-TEST child (the wrong derived name) was certified GREEN by the exit \
              status alone — the body never ran",
         );
-        let text = panic_text(error);
+        let text = panic_text(&error);
         assert!(
             text.contains(wrong),
             "G-913: the hard red must NAME the derived libtest name ({wrong:?}): {text}"
@@ -6866,7 +6873,7 @@ mod rig2_unit_tests {
             outcome.is_ok(),
             "G-914: a spawn failure (missing setpriv) must be a PRINTED environment skip, never \
              a red: {}",
-            panic_text(outcome.unwrap_err())
+            panic_text(&outcome.unwrap_err())
         );
     }
 
@@ -6897,7 +6904,10 @@ mod rig2_unit_tests {
             // The re-exec child: the body's panic must FLY — the child's
             // own libtest result (`1 failed`) is what the parent
             // classifies on.
-            nonroot_body_or_reexec("g914_child_failure_names_the_cause_and_sweeps", g914_forced_child_panic);
+            nonroot_body_or_reexec(
+                "g914_child_failure_names_the_cause_and_sweeps",
+                g914_forced_child_panic,
+            );
             return;
         }
         if unsafe { libc::getuid() } != 0 {
@@ -6916,18 +6926,23 @@ mod rig2_unit_tests {
             for entry in entries.flatten() {
                 if entry.file_name().to_string_lossy().contains("-g914p") {
                     if let Err(error) = remove_tree(&entry.path()) {
-                        eprintln!("[G-914] pre-clean of {} failed: {error}", entry.path().display());
+                        eprintln!(
+                            "[G-914] pre-clean of {} failed: {error}",
+                            entry.path().display()
+                        );
                     }
                 }
             }
         }
         let home = Path::new("/tmp/opencode").join(format!("t9-rig2b-home-{}", std::process::id()));
         let outcome = std::panic::catch_unwind(|| {
-            nonroot_body_or_reexec("g914_child_failure_names_the_cause_and_sweeps", g914_forced_child_panic)
+            nonroot_body_or_reexec(
+                "g914_child_failure_names_the_cause_and_sweeps",
+                g914_forced_child_panic,
+            )
         });
-        let text = panic_text(
-            outcome.expect_err("G-914: the forced child panic must redden the parent"),
-        );
+        let text =
+            panic_text(&outcome.expect_err("G-914: the forced child panic must redden the parent"));
         assert!(
             text.contains("G-914 FORCED CHILD PANIC"),
             "G-914: the red must quote the child's panic — got: {text}"
@@ -6936,11 +6951,7 @@ mod rig2_unit_tests {
             !text.contains("the chmod order is broken"),
             "G-914: the hard-coded chmod-order diagnosis must be gone — got: {text}"
         );
-        assert!(
-            !home.exists(),
-            "G-914: the HOME fixture survived the red: {}",
-            home.display()
-        );
+        assert!(!home.exists(), "G-914: the HOME fixture survived the red: {}", home.display());
         // The red child's sandbox root (`t9w1-<child-pid>-g914p*`): the tag
         // is this leg's alone — nothing may carry it after the red (a
         // nobody-owned root no parent sweep used to clear).
@@ -6972,7 +6983,8 @@ mod rig2_unit_tests {
         let _sweep = Sweep(base.clone());
         let outside = base.join("outside");
         std::fs::create_dir_all(&outside).expect("the outside dir");
-        std::fs::write(outside.join("keep.txt"), b"G-917: I must survive").expect("the outside file");
+        std::fs::write(outside.join("keep.txt"), b"G-917: I must survive")
+            .expect("the outside file");
         let root = base.join("root");
         std::fs::create_dir_all(&root).expect("the planted root");
         std::os::unix::fs::symlink(&outside, root.join("link")).expect("plant the dir link");
@@ -6995,7 +7007,8 @@ mod rig2_unit_tests {
     /// link as a dangling link.
     #[test]
     fn g917_copy_stages_links_as_links() {
-        let base = Path::new("/tmp/opencode").join(format!("t9-rig2c-g917c-{}", std::process::id()));
+        let base =
+            Path::new("/tmp/opencode").join(format!("t9-rig2c-g917c-{}", std::process::id()));
         let _sweep = Sweep(base.clone());
         let src = base.join("src");
         std::fs::create_dir_all(src.join("real")).expect("the src dir");
@@ -7008,7 +7021,7 @@ mod rig2_unit_tests {
         assert!(
             outcome.is_ok(),
             "G-917: the copy must not panic on a dangling link: {}",
-            panic_text(outcome.unwrap_err())
+            panic_text(&outcome.unwrap_err())
         );
         let link = staged.join("dir-link");
         assert!(
@@ -7070,7 +7083,8 @@ mod rig2_unit_tests {
         std::fs::create_dir_all(tree.join("inner/locked")).expect("plant the tree");
         {
             use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(tree.join("inner/locked")).expect("the locked dir").permissions();
+            let mut perms =
+                std::fs::metadata(tree.join("inner/locked")).expect("the locked dir").permissions();
             perms.set_mode(0o555);
             std::fs::set_permissions(tree.join("inner/locked"), perms)
                 .expect("chmod the planted child");
@@ -7079,10 +7093,7 @@ mod rig2_unit_tests {
             std::os::unix::fs::chown(path, Some(65534), Some(65534))
                 .unwrap_or_else(|e| panic!("G-918: chown {}: {e}", path.display()));
         }
-        let _knob = EnvGuard::arm(
-            "T9_RIG2C_G918_TREE",
-            Some(tree.display().to_string().as_str()),
-        );
+        let _knob = EnvGuard::arm("T9_RIG2C_G918_TREE", Some(tree.display().to_string().as_str()));
         let outcome = std::panic::catch_unwind(|| {
             nonroot_body_or_reexec("g918_planted_unremovable_child_is_named", || {
                 unreachable!("the child takes the env-var branch at the top of this test")
@@ -7091,7 +7102,7 @@ mod rig2_unit_tests {
         assert!(
             outcome.is_ok(),
             "G-918: the child's chained-error assertion failed: {}",
-            panic_text(outcome.unwrap_err())
+            panic_text(&outcome.unwrap_err())
         );
     }
 
@@ -7136,7 +7147,8 @@ mod rig2_unit_tests {
     /// frame). The preload line is unchanged.
     #[test]
     fn g896_ref_bunfig_disables_auto_install() {
-        let base = Path::new("/tmp/opencode").join(format!("t9-rig2c-g896f-{}", std::process::id()));
+        let base =
+            Path::new("/tmp/opencode").join(format!("t9-rig2c-g896f-{}", std::process::id()));
         let _sweep = Sweep(base.clone());
         let project = base.join("project");
         std::fs::create_dir_all(&project).expect("the project dir");

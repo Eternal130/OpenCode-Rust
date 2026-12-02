@@ -171,7 +171,7 @@ export function insert(parent, child) {
 /// very tree the staged preload and `ref_stage`'s version contract run
 /// against). The ref side used to stage NOTHING for the import: the
 /// ref's runtime-plugin-support rewrite never reached the fixture (a
-/// config drop-in OUTSIDE node_modules), so Bun's RUNTIME AUTO-INSTALL
+/// config drop-in OUTSIDE `node_modules`), so Bun's RUNTIME AUTO-INSTALL
 /// supplied the package — `@opentui/solid@0.9.12` FROM THE REGISTRY plus
 /// 285 transitive deps, printing the first progress frame
 /// `  🔍 Resolving [2/2]` onto the ref TUI's PTY under `CI=1` (the
@@ -180,7 +180,7 @@ export function insert(parent, child) {
 /// 0.5.14). With the link, node resolution finds the package in the
 /// fixture's own `node_modules` — no registry, no cache — and the
 /// reference stage's bunfig switches the auto-install OFF outright
-/// (`[install] auto = "disable"`, realchain_harness.rs's
+/// (`[install] auto = "disable"`, `realchain_harness.rs`'s
 /// `write_ref_bunfig`): a boot-time unresolvable import on the ref side
 /// fails LOUDLY naming the package instead of fetching it. The port
 /// side's host-shim is the port's contract and stays as it is.
