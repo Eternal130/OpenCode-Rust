@@ -7417,6 +7417,124 @@ mod rig2_unit_tests {
         );
     }
 
+    /// G-914 PROVE (rig2d, the REOPENED addendum's PROVE FIRST) — the
+    /// parent-death signal, read back IN THE CHILD. The closure's
+    /// parent-death sentence is false on the only path where the re-exec
+    /// runs: `arm_pdeathsig` arms the SETPRIV command (the `prctl` runs
+    /// in the forked child before `execve(setpriv)`), and setpriv's
+    /// credential change (`--reuid/--regid/--clear-groups`) CLEARS it —
+    /// the controller's probe read `PR_GET_PDEATHSIG` back as 0 through
+    /// the harness's exact argv (and 9 with `--pdeathsig keep` added).
+    /// This leg's re-exec child reads the signal back and prints it:
+    /// 0 today (RED), SIGKILL after the fix.
+    #[test]
+    fn g914_pdeathsig_survives_the_setpriv_reexec() {
+        if unsafe { libc::getuid() } != 0 {
+            eprintln!(
+                "G-914 PROVE SKIP (unprivileged runner shape — nothing can be proven: the \
+                 pdeathsig probe needs the root re-exec branch, and the runner's nextest \
+                 parent never arms the signal; G-928 census: printed skip)"
+            );
+            return;
+        }
+        nonroot_body_or_reexec("g914_pdeathsig_survives_the_setpriv_reexec", || {
+            // IN THE CHILD (uid 65534, spawned through the harness's
+            // exact setpriv argv): read the armed signal back. The parent
+            // armed PR_SET_PDEATHSIG before execve(setpriv); only
+            // `--pdeathsig keep` on the argv carries it across the
+            // credential change.
+            let mut sig: libc::c_int = 0;
+            let rc = unsafe {
+                libc::prctl(
+                    libc::PR_GET_PDEATHSIG,
+                    &mut sig as *mut libc::c_int as libc::c_ulong,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            assert!(
+                rc == 0 && sig == libc::SIGKILL,
+                "G-914: PR_GET_PDEATHSIG read back in the re-exec child must be SIGKILL \
+                 (9) — got rc {rc}, sig {sig}: setpriv's credential change \
+                 (--reuid/--regid/--clear-groups) clears the armed signal unless the \
+                 argv carries --pdeathsig keep"
+            );
+        });
+    }
+
+    /// G-918 PROVE (rig2d, G-914 REOPENED, audit A2) — the knob is
+    /// validated for SHAPE only and by ANY process: an inherited
+    /// `T9_RIG2C_G918_TREE` value (the shape nextest passes through the
+    /// environment), read by a ROOT process, sailed the shape assert
+    /// (any digit tail), `remove_tree` SUCCEEDED as root, and the
+    /// `expect_err` that followed blamed uid 65534 — while the tree the
+    /// value named was GONE. After the fix the value is REFUSED —
+    /// naming it — through the marker, the uid and the planter's pid,
+    /// and the tree it names is left INTACT.
+    ///
+    /// The leg plants a VICTIM tree under a root whose digit tail names
+    /// a pid that is not this process's (an inherited value never names
+    /// the reader's own root: this copy's digits are `<pid>999` — never
+    /// a live planter's pid, never a real leg's planted root, unique per
+    /// concurrent copy), then runs THIS binary's `g918` test as a root
+    /// subprocess with the knob in its environment — no marker, no
+    /// setpriv: exactly the inherited shape.
+    #[test]
+    fn g918_inherited_knob_value_is_refused_as_root() {
+        if unsafe { libc::getuid() } != 0 {
+            eprintln!(
+                "G-918 PROVE SKIP (unprivileged runner shape — nothing can be proven: the \
+                 refusal needs a root reader of an inherited value; G-928 census: printed \
+                 skip)"
+            );
+            return;
+        }
+        let base =
+            Path::new("/tmp/opencode").join(format!("t9-rig2c-g918-{}999", std::process::id()));
+        let _sweep = Sweep(base.clone());
+        let tree = base.join("tree/inner/locked");
+        std::fs::create_dir_all(&tree).expect("G-918 prove: plant the victim tree");
+        std::fs::write(tree.join("keep.txt"), b"G-918: I must survive")
+            .expect("G-918 prove: the victim sentinel");
+        // The g918 test's libtest name, derived the way the helper
+        // derives its own (the harness is #[path]-included under a
+        // different module path by every realchain binary).
+        let module = module_path!();
+        let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+        let derived = format!("{module}::g918_planted_unremovable_child_is_named");
+        let exe = std::env::current_exe().expect("G-918 prove: the test binary path");
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--exact")
+            .arg(&derived)
+            .arg("--nocapture")
+            .env("T9_RIG2C_G918_TREE", &base)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = cmd.spawn().expect("G-918 prove: spawn the g918 subprocess");
+        let (status, stdout, stderr) = nonroot_wait_child(child, "g918-inherited-knob-prove");
+        eprintln!(
+            "G-918 prove subprocess: status {status:?}\n--- subprocess stdout ---\n{stdout}\
+             \n--- subprocess stderr ---\n{stderr}"
+        );
+        let output = format!("{stdout}\n{stderr}");
+        assert!(
+            !status.success(),
+            "G-918 prove: the subprocess must RED (the refusal), got {status:?}"
+        );
+        assert!(
+            output.contains("REFUSING to touch the inherited value")
+                && output.contains(base.display().to_string().as_str()),
+            "G-918 prove: the refusal must NAME the inherited value — got: {output}"
+        );
+        assert!(
+            tree.join("keep.txt").exists(),
+            "G-918 prove: the tree the inherited value named was REMOVED (the old code \
+             remove_tree'd it as root and the red that followed blamed uid 65534) — the \
+             tree must stay intact"
+        );
+    }
+
     /// G-917/F5 PROVE (R2, audit A7) — the read-only WALKER is link-safe:
     /// the old `g904_assert_readonly_tree` doc claimed the staged tree
     /// "carries none" links (false since G-917: `copy_tree_readonly`
