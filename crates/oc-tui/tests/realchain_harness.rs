@@ -6578,6 +6578,24 @@ mod rig2_unit_tests {
         std::env::var("T9_NONROOT_SETPRIV").unwrap_or_else(|_| "/usr/bin/setpriv".into())
     }
 
+    /// (a) rig2d, G-914 REOPENED — the setpriv CRED FLAGS of the non-root
+    /// re-exec, ONE definition shared by `nonroot_body_or_reexec` and the
+    /// `g914_pdeathsig_survives_the_setpriv_reexec` probe leg: the
+    /// `--pdeathsig keep` pair makes setpriv PRESERVE the armed
+    /// PR_SET_PDEATHSIG across its credential change — without the flag
+    /// the change CLEARS it (the reader read `PR_GET_PDEATHSIG` back as
+    /// 0 through this exact argv: the controller's probe, case B, and
+    /// the leg's RED on the keep-less chain). Sharing one definition is
+    /// what makes the leg a regression guard: dropping the flag here
+    /// reddens both.
+    fn setpriv_cred_flags(cmd: &mut std::process::Command) {
+        cmd.arg("--reuid=65534")
+            .arg("--regid=65534")
+            .arg("--clear-groups")
+            .arg("--pdeathsig")
+            .arg("keep");
+    }
+
     /// G-904/WP1 (rig2b) — the NONROOT RE-EXEC mechanism. This dev box
     /// runs as root, and root ignores the 0o555/0o444 permission bits,
     /// so the chmod-order defect (G-904) is invisible to a plain
@@ -6621,8 +6639,8 @@ mod rig2_unit_tests {
     /// the `g914_pdeathsig_survives_the_setpriv_reexec` leg) — and
     /// `arm_pdeathsig`'s getppid check closes the fork-to-prctl race;
     /// the wait is BOUNDED (240 s — every wrapped leg runs in well
-    /// under a second: the closing chain's slowest wrapped leg measured
-    /// 0.116 s), and the parent sweeps the child's `t9w1-<child-pid>-*`
+    /// under a second: the slowest measured 0.497 s at sixteen-thread
+    /// concurrency), and the parent sweeps the child's `t9w1-<child-pid>-*`
     /// roots after the wait.
     ///
     /// G-933 (rig2d): the helper RETURNS what happened — `Ran` (the
@@ -6664,8 +6682,8 @@ mod rig2_unit_tests {
     /// G-914 (rig2c) — the BOUNDED wait + output drain for the re-exec
     /// child: a hung child used to block the parent forever (the piped
     /// `wait_with_output` never EOFs). On expiry (240 s — every wrapped
-    /// leg runs in well under a second: the closing chain's slowest
-    /// wrapped leg measured 0.116 s) the child is killed through our own
+    /// leg runs in well under a second: the slowest measured 0.497 s at
+    /// sixteen-thread concurrency) the child is killed through our own
     /// handle and the red carries everything collected so far.
     /// F4 (rig2c R2, audit A4): the BOUND is real on BOTH ends now —
     /// the old code joined the drain threads WITHOUT a limit after the
@@ -6825,10 +6843,8 @@ mod rig2_unit_tests {
         let module = module.split_once("::").map_or(module, |(_, rest)| rest);
         let derived = format!("{module}::{name}");
         let mut cmd = std::process::Command::new(setpriv_path());
-        cmd.arg("--reuid=65534")
-            .arg("--regid=65534")
-            .arg("--clear-groups")
-            .arg(&exe)
+        setpriv_cred_flags(&mut cmd);
+        cmd.arg(&exe)
             .arg("--exact")
             .arg(&derived)
             .arg("--nocapture")
@@ -6837,10 +6853,10 @@ mod rig2_unit_tests {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         // G-914: the child dies with this test process (PR_SET_PDEATHSIG,
-        // carried across setpriv's credential change by `--pdeathsig
-        // keep` above, with the fork-to-prctl race closed by the getppid
-        // check in `arm_pdeathsig`; the spawn is synchronous on the test
-        // thread, so the async-worker caveat documented on
+        // carried across setpriv's credential change by `setpriv_cred_flags`'
+        // `--pdeathsig keep`, with the fork-to-prctl race closed by the
+        // getppid check in `arm_pdeathsig`; the spawn is synchronous on the
+        // test thread, so the async-worker caveat documented on
         // `arm_pdeathsig` does not apply — a killed parent no longer
         // strands the re-exec child).
         arm_pdeathsig(&mut cmd);
@@ -7639,10 +7655,8 @@ mod rig2_unit_tests {
                       print('PR_GET_PDEATHSIG rc=%d value=%d uid=%d' % (r, v.value, \
                       os.getuid()))\n";
         let mut cmd = std::process::Command::new(setpriv_path());
-        cmd.arg("--reuid=65534")
-            .arg("--regid=65534")
-            .arg("--clear-groups")
-            .arg("python3")
+        setpriv_cred_flags(&mut cmd);
+        cmd.arg("python3")
             .arg("-c")
             .arg(reader)
             .env("HOME", &home)
