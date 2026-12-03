@@ -7429,19 +7429,24 @@ mod rig2_unit_tests {
     /// 0 today (RED), SIGKILL after the fix.
     #[test]
     fn g914_pdeathsig_survives_the_setpriv_reexec() {
-        if unsafe { libc::getuid() } != 0 {
-            eprintln!(
-                "G-914 PROVE SKIP (unprivileged runner shape — nothing can be proven: the \
-                 pdeathsig probe needs the root re-exec branch, and the runner's nextest \
-                 parent never arms the signal; G-928 census: printed skip)"
-            );
-            return;
-        }
         nonroot_body_or_reexec("g914_pdeathsig_survives_the_setpriv_reexec", || {
-            // IN THE CHILD (uid 65534, spawned through the harness's
-            // exact setpriv argv): read the armed signal back. The parent
-            // armed PR_SET_PDEATHSIG before execve(setpriv); only
-            // `--pdeathsig keep` on the argv carries it across the
+            if std::env::var_os(NONROOT_MARKER).is_none() {
+                // The runner shape (this process already is unprivileged
+                // and NEXTEST — not the re-exec — spawned it): the signal
+                // was never armed in this process; nothing can be proven
+                // here. The re-exec child carries the marker and takes the
+                // probe below.
+                eprintln!(
+                    "G-914 PROVE SKIP (unprivileged runner shape — nothing can be \
+                     proven: the pdeathsig probe needs the root re-exec branch; G-928 \
+                     census: printed skip)"
+                );
+                return;
+            }
+            // IN THE RE-EXEC CHILD (uid 65534, spawned through the
+            // harness's exact setpriv argv): read the armed signal back.
+            // The parent armed PR_SET_PDEATHSIG before execve(setpriv);
+            // only `--pdeathsig keep` on the argv carries it across the
             // credential change.
             let mut sig: libc::c_int = 0;
             let rc = unsafe {
