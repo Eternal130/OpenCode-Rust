@@ -6743,11 +6743,8 @@ mod rig2_unit_tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 let now = std::time::Instant::now();
-                let timeout = if now >= deadline {
-                    std::time::Duration::ZERO
-                } else {
-                    deadline - now
-                };
+                let timeout =
+                    if now >= deadline { std::time::Duration::ZERO } else { deadline - now };
                 // EOF (`None`), the TOTAL timeout and a disconnect all
                 // end the collection — what arrived by then is what the
                 // red carries.
@@ -7227,7 +7224,8 @@ mod rig2_unit_tests {
         }
         let _knob = EnvGuard::arm("T9_NONROOT_SETPRIV", Some("/nonexistent/rig2c/setpriv"));
         let outcome = std::panic::catch_unwind(|| {
-            nonroot_body_or_reexec("g914_missing_setpriv_prints_an_environment_skip", || {                // The marker is set ONLY on this leg's re-exec child: the
+            nonroot_body_or_reexec("g914_missing_setpriv_prints_an_environment_skip", || {
+                // The marker is set ONLY on this leg's re-exec child: the
                 // body must never run there — the spawn was supposed to
                 // FAIL.
                 assert!(
@@ -7594,10 +7592,9 @@ mod rig2_unit_tests {
         // reason; `Ran` is the child's own chained-error assertion
         // having actually run.
         match outcome {
-            Err(error) => panic!(
-                "G-918: the child's chained-error assertion failed: {}",
-                panic_text(&error)
-            ),
+            Err(error) => {
+                panic!("G-918: the child's chained-error assertion failed: {}", panic_text(&error))
+            }
             Ok(NonrootOutcome::Skipped(reason)) => panic!(
                 "G-933: the prove never ran — the re-exec child never reached libtest: \
                  {reason}"
