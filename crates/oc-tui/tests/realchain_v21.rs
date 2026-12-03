@@ -169,21 +169,28 @@ export function insert(parent, child) {
 /// fixture's `@opentui/solid` import: a LINK to the reference checkout's
 /// own pinned package (`packages/tui/node_modules/@opentui/solid` — the
 /// very tree the staged preload and `ref_stage`'s version contract run
-/// against). The ref side used to stage NOTHING for the import: the
-/// ref's runtime-plugin-support rewrite never reached the fixture (a
-/// config drop-in OUTSIDE `node_modules`), so Bun's RUNTIME AUTO-INSTALL
-/// supplied the package — `@opentui/solid@0.9.12` FROM THE REGISTRY plus
-/// 285 transitive deps, printing the first progress frame
-/// `  🔍 Resolving [2/2]` onto the ref TUI's PTY under `CI=1` (the
-/// rig2c prove: the frame reproduced under the rig's reference stage
-/// with an empty cache; the registry version ≠ the checkout's pinned
-/// 0.5.14). With the link, node resolution finds the package in the
-/// fixture's own `node_modules` — no registry, no cache — and the
-/// reference stage's bunfig switches the auto-install OFF outright
-/// (`[install] auto = "disable"`, `realchain_harness.rs`'s
-/// `write_ref_bunfig`): a boot-time unresolvable import on the ref side
-/// fails LOUDLY naming the package instead of fetching it. The port
-/// side's host-shim is the port's contract and stays as it is.
+/// against). THE MODEL (R2, corrected — rig2d's text fix; R1 wrongly
+/// said the runtime-plugin-support rewrite "never reached the fixture"):
+/// the import itself ALWAYS resolved through the reference's RUNTIME
+/// PLUGIN — the host's runtime module installs a rewrite loader for
+/// non-`node_modules` source files, and the reference loads a config
+/// drop-in's import with NO `node_modules` (`realchain_v21b.rs:284` /
+/// `realchain_v22a.rs:817` import it, their ref sides stage NO link
+/// (`:608` / `:879`) and pass under the switch). The progress frame
+/// `  🔍 Resolving [2/2]` on the ref TUI's PTY under `CI=1` was never a
+/// load failure: it was the dependency SCAN's `Bun.resolveSync`
+/// (`packages/plugin/src/source.bun.ts:43-47`) meeting the drop-in's
+/// bare import with the auto-install ENABLED — Bun fetched
+/// `@opentui/solid@0.9.12` from the registry (the registry version ≠
+/// the checkout's pinned 0.5.14) on a cold cache. With the link, node
+/// resolution finds the package in the fixture's own `node_modules` —
+/// no registry, no cache — and the reference stage's bunfig switches
+/// the auto-install OFF outright (`[install] auto = "disable"`,
+/// `realchain_harness.rs`'s `write_ref_bunfig`) — THE switch is the
+/// mechanism, the link is belt-and-braces — so a boot-time
+/// unresolvable import on the ref side fails LOUDLY naming the package
+/// instead of fetching it. The port side's host-shim is the port's
+/// contract and stays as it is.
 ///
 /// The link is removed as a LINK (never followed) — the sweep's
 /// `remove_tree` is symlink-safe (G-917) precisely so a staged link

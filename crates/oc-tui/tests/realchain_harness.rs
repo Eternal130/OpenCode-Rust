@@ -1770,14 +1770,31 @@ pub struct ManagedServer {
 /// kernel delivers SIGKILL to these children on the next parent death
 /// notification, so no direct child can outlive its test.
 ///
+/// G-914 (rig2d, the REOPENED addendum): the fork-to-prctl RACE is
+/// closed — if the parent died between fork(2) and the `prctl` below,
+/// the child is already reparented and the death signal would watch the
+/// ADOPTIVE parent forever; the `getppid` check after the `prctl`
+/// catches it and the child exits through the exec-error path
+/// (`ESRCH`, allocation-free: this code runs post-fork in a
+/// multithreaded process) instead of running orphaned.
+///
 /// NOTE: this deliberately does NOT reach the managed daemon itself —
 /// `service start` daemonizes it into a detached grandchild (reparented
 /// to PID 1), whose real reaper is the polling supervisor below.
 fn arm_pdeathsig(command: &mut Command) {
+    // The parent's pid, read BEFORE the spawn: in the forked child,
+    // getppid() equals it unless the parent already died (reparented).
+    let parent = std::process::id();
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
+            }
+            // The race: the prctl above armed the signal for the parent
+            // as of NOW — a parent that died before it never triggers
+            // the delivery (the child was reparented). Self-exit.
+            if libc::getppid() != parent as libc::pid_t {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
             }
             Ok(())
         });
@@ -6598,12 +6615,32 @@ mod rig2_unit_tests {
     /// failed` is a red QUOTING the child's panic (the old message
     /// hard-coded "the chmod order is broken" for every failure). The
     /// HOME fixture is swept by a guard FROM THE MOMENT it exists, the
-    /// child carries PR_SET_PDEATHSIG (a killed parent takes it down),
-    /// the wait is BOUNDED (240 s — the slowest wrapped leg runs in
-    /// ~60 s), and the parent sweeps the child's `t9w1-<child-pid>-*`
+    /// child carries PR_SET_PDEATHSIG — preserved across setpriv's
+    /// credential change by `--pdeathsig keep` on the argv (setpriv
+    /// clears the armed signal otherwise; the child reads it back in
+    /// the `g914_pdeathsig_survives_the_setpriv_reexec` leg) — and
+    /// `arm_pdeathsig`'s getppid check closes the fork-to-prctl race;
+    /// the wait is BOUNDED (240 s — every wrapped leg runs in well
+    /// under a second: the closing chain's slowest wrapped leg measured
+    /// 0.116 s), and the parent sweeps the child's `t9w1-<child-pid>-*`
     /// roots after the wait.
     ///
-    /// F3 (rig2c R2, audit A3) — the TWO knobs this mechanism's legs
+    /// G-933 (rig2d): the helper RETURNS what happened — `Ran` (the
+    /// body ran under an unprivileged uid: the re-exec child's own
+    /// libtest run, or directly when this process already is
+    /// unprivileged) or `Skipped(reason)` (the body did NOT run: an
+    /// environment skip, PRINTED here, with its reason). The old `()`
+    /// return made a skip invisible to the caller — a parent-side
+    /// prove leg certified a green while its child never reached
+    /// libtest (with `T9_NONROOT_SETPRIV` pointed at `/bin/false` —
+    /// spawns, exits 1, no banner — every is_ok leg PASSED vacuously
+    /// and every expect_err leg reddened with the wrong diagnosis).
+    /// Every PARENT-SIDE PROVE leg now asserts `Ran` and otherwise
+    /// REDS naming the reason; the HONEST legs (g869, g904) keep
+    /// accepting a printed environment skip (a root box that cannot
+    /// run the re-exec does not redden them).
+    ///
+    /// F3 (rig2c R2, audit A3) — the THREE knobs this mechanism's legs
     /// read, documented here and deliberately NOT in `rig_knobs()` (that
     /// census has a registered owner, G-826's family; adding keys would
     /// change every export's metadata bytes):
@@ -6614,16 +6651,21 @@ mod rig2_unit_tests {
     /// `T9_RIG2C_G918_TREE` — the planted tree's ROOT for the g918
     /// prove child, which removes `<root>/tree` as uid 65534 (UNSET by
     /// default; armed by that leg's parent through `EnvGuard`, inherited
-    /// by the re-exec child, and VALIDATED to
-    /// `/tmp/opencode/t9-rig2c-g918-<digits>` EXACTLY before anything
-    /// is removed — the tree path is DERIVED from the validated root,
-    /// never taken from the env, so an inherited value naming any other
-    /// path never reaches `remove_tree`).
+    /// by the re-exec child, and VALIDATED for the MARKER, the UID and
+    /// the PLANTER'S PID before anything is removed — the tree path is
+    /// DERIVED from the validated root, never taken from the env, so an
+    /// inherited value naming any other path never reaches
+    /// `remove_tree`).
+    /// `T9_RIG2C_G914_TAG` — the g914 leg's per-parent sandbox tag
+    /// (`g914p<parent-pid>`; the THIRD reader the old "TWO knobs" text
+    /// missed — read by `g914_forced_child_panic`, UNSET by default,
+    /// armed by that leg's parent through an `EnvGuard`).
     ///
     /// G-914 (rig2c) — the BOUNDED wait + output drain for the re-exec
     /// child: a hung child used to block the parent forever (the piped
-    /// `wait_with_output` never EOFs). On expiry (240 s — the slowest
-    /// wrapped leg runs in ~60 s) the child is killed through our own
+    /// `wait_with_output` never EOFs). On expiry (240 s — every wrapped
+    /// leg runs in well under a second: the closing chain's slowest
+    /// wrapped leg measured 0.116 s) the child is killed through our own
     /// handle and the red carries everything collected so far.
     /// F4 (rig2c R2, audit A4): the BOUND is real on BOTH ends now —
     /// the old code joined the drain threads WITHOUT a limit after the
@@ -6674,12 +6716,27 @@ mod rig2_unit_tests {
         /// takes what arrived within the bound. A few seconds is far
         /// beyond anything a wrapped leg writes after its child is
         /// reaped.
+        /// (d) rig2d: the bound is TOTAL per collection, not per
+        /// receive — the old loop gave EACH `recv_timeout` its own 5 s,
+        /// so a slow drip (a chunk every 4 s, forever) collected
+        /// forever.
         fn collect_bounded(rx: &Receiver<Option<Vec<u8>>>) -> String {
             let mut bytes = Vec::new();
-            // EOF (`None`), a timeout and a disconnect all end the
-            // collection — what arrived by then is what the red carries.
-            while let Ok(Some(chunk)) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
-                bytes.extend_from_slice(&chunk);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let now = std::time::Instant::now();
+                let timeout = if now >= deadline {
+                    std::time::Duration::ZERO
+                } else {
+                    deadline - now
+                };
+                // EOF (`None`), the TOTAL timeout and a disconnect all
+                // end the collection — what arrived by then is what the
+                // red carries.
+                match rx.recv_timeout(timeout) {
+                    Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+                    _ => break,
+                }
             }
             String::from_utf8_lossy(&bytes).into_owned()
         }
@@ -6711,9 +6768,13 @@ mod rig2_unit_tests {
                 }
                 Err(error) => {
                     // F4: kill + reap BEFORE the panic — a `try_wait` error
-                    // must not leave the child running.
+                    // must not leave the child running. (d) rig2d: the
+                    // sandbox sweep too — the timeout path sweeps below
+                    // while this path used to leak the child's
+                    // `t9w1-<pid>-*` roots straight into the panic.
                     let _ = child.kill();
                     let _ = child.wait();
+                    sweep_sandboxes_for(pid);
                     panic!("G-914: try_wait on the re-exec child {pid}: {error}");
                 }
             }
@@ -6726,16 +6787,26 @@ mod rig2_unit_tests {
         (status, stdout, stderr)
     }
 
-    fn nonroot_body_or_reexec(name: &str, body: impl FnOnce()) {
+    /// G-933 (rig2d) — what `nonroot_body_or_reexec` hands back (see
+    /// the contract on the mechanism's doc above): `Ran`, or
+    /// `Skipped(reason)` — an environment skip the helper PRINTED, with
+    /// its reason, so a parent-side prove leg can RED naming it instead
+    /// of certifying a vacuous green.
+    enum NonrootOutcome {
+        Ran,
+        Skipped(String),
+    }
+
+    fn nonroot_body_or_reexec(name: &str, body: impl FnOnce()) -> NonrootOutcome {
         if std::env::var_os(NONROOT_MARKER).is_some() {
             // The re-exec child: the body runs here, as the uid setpriv chose.
             body();
-            return;
+            return NonrootOutcome::Ran;
         }
         if unsafe { libc::getuid() } != 0 {
             // Already unprivileged (the CI runner): the body runs here.
             body();
-            return;
+            return NonrootOutcome::Ran;
         }
         // Root (the dev box): re-execute this test binary as nobody.
         let exe = std::env::current_exe().expect("G-904: the test binary path");
@@ -6765,10 +6836,13 @@ mod rig2_unit_tests {
             .env("HOME", &home)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        // G-914: the child dies with this test process (PR_SET_PDEATHSIG;
-        // the spawn is synchronous on the test thread, so the
-        // async-worker caveat documented on `arm_pdeathsig` does not
-        // apply — a killed parent no longer strands the re-exec child).
+        // G-914: the child dies with this test process (PR_SET_PDEATHSIG,
+        // carried across setpriv's credential change by `--pdeathsig
+        // keep` above, with the fork-to-prctl race closed by the getppid
+        // check in `arm_pdeathsig`; the spawn is synchronous on the test
+        // thread, so the async-worker caveat documented on
+        // `arm_pdeathsig` does not apply — a killed parent no longer
+        // strands the re-exec child).
         arm_pdeathsig(&mut cmd);
         let child = match cmd.spawn() {
             Ok(child) => child,
@@ -6776,12 +6850,13 @@ mod rig2_unit_tests {
                 // G-914: a spawn failure is an ENVIRONMENT problem (a
                 // missing setpriv binary, ENOENT) — a PRINTED skip with
                 // the error, never the chmod-order red.
-                eprintln!(
-                    "G-914 SETPRIV-REEXEC SKIP: the re-exec of {name} could not be spawned \
-                     ({error}; setpriv path {}) — an environment failure, not the chmod order",
+                let reason = format!(
+                    "the re-exec of {name} could not be spawned ({error}; setpriv path {}) — \
+                     an environment failure, not the chmod order",
                     setpriv_path()
                 );
-                return;
+                eprintln!("G-914 SETPRIV-REEXEC SKIP: {reason}");
+                return NonrootOutcome::Skipped(reason);
             }
         };
         let pid = child.id();
@@ -6808,11 +6883,12 @@ mod rig2_unit_tests {
             // the test runner (a uid that cannot traverse the binary, a
             // crash before main) — a PRINTED environment skip with the
             // child's stderr, never the chmod-order red.
-            eprintln!(
-                "G-914 SETPRIV-REEXEC SKIP: the child never reached libtest (derived name \
-                 {derived:?})\n--- child stderr ---\n{stderr}"
+            let reason = format!(
+                "the child never reached libtest (derived name {derived:?})\n--- child \
+                 stderr ---\n{stderr}"
             );
-            return;
+            eprintln!("G-914 SETPRIV-REEXEC SKIP: {reason}");
+            return NonrootOutcome::Skipped(reason);
         }
         if !stdout.contains("test result: ok. 1 passed; 0 failed") {
             panic!(
@@ -6825,6 +6901,7 @@ mod rig2_unit_tests {
             status.success(),
             "G-914: the re-exec child of {name} exited {status:?} although its test passed"
         );
+        NonrootOutcome::Ran
     }
 
     // -- G-869: read-only staging -------------------------------------------
@@ -7075,8 +7152,9 @@ mod rig2_unit_tests {
     fn g913_zero_test_child_is_a_hard_red() {
         if unsafe { libc::getuid() } != 0 {
             eprintln!(
-                "G-913 prove: the parent's guard only exists in the root re-exec branch — this \
-                 process is unprivileged (the CI runner shape); skipped"
+                "G-913 PROVE SKIP (unprivileged runner shape — nothing can be proven: the \
+                 parent's guard only exists in the root re-exec branch; G-928 census: \
+                 printed skip)"
             );
             return;
         }
@@ -7084,12 +7162,22 @@ mod rig2_unit_tests {
         let outcome = std::panic::catch_unwind(|| {
             nonroot_body_or_reexec(wrong, || {
                 panic!("G-913: the body must NEVER run under a wrong derived name");
-            });
+            })
         });
-        let error = outcome.expect_err(
-            "G-913: a ZERO-TEST child (the wrong derived name) was certified GREEN by the exit \
-             status alone — the body never ran",
-        );
+        // G-933: a skipped child (never reached libtest — the /bin/false
+        // shape) used to reach the expect_err below and redden with the
+        // WRONG diagnosis ("certified GREEN by the exit status alone").
+        // The skip is now a VALUE: the leg REDS naming the reason.
+        let error = match outcome {
+            Err(error) => error,
+            Ok(NonrootOutcome::Skipped(reason)) => panic!(
+                "G-933: the prove never ran — the re-exec child never reached libtest \
+                 (derived name {wrong:?}): {reason}"
+            ),
+            Ok(NonrootOutcome::Ran) => {
+                panic!("G-913: the body ran under a wrong derived name")
+            }
+        };
         let text = panic_text(&error);
         assert!(
             text.contains(wrong),
@@ -7107,30 +7195,51 @@ mod rig2_unit_tests {
     /// hard-coded chmod-order diagnosis.
     #[test]
     fn g914_missing_setpriv_prints_an_environment_skip() {
+        if unsafe { libc::getuid() } != 0 {
+            // G-933 (rig2d): the runner shape is a PRINTED skip of its
+            // own now — the spawn-failure classification only exists in
+            // the root re-exec branch, and the old shape silently ran
+            // the body's "nothing to prove here" print through the
+            // helper's unprivileged branch (a vacuous green on the very
+            // leg that closes G-914).
+            eprintln!(
+                "G-914 PROVE SKIP (unprivileged runner shape — nothing can be proven: the \
+                 spawn-failure classification only exists in the root re-exec branch; \
+                 G-928 census: printed skip)"
+            );
+            return;
+        }
         let _knob = EnvGuard::arm("T9_NONROOT_SETPRIV", Some("/nonexistent/rig2c/setpriv"));
         let outcome = std::panic::catch_unwind(|| {
-            nonroot_body_or_reexec("g914_missing_setpriv_prints_an_environment_skip", || {
-                // The marker is set ONLY on this leg's re-exec child: the
+            nonroot_body_or_reexec("g914_missing_setpriv_prints_an_environment_skip", || {                // The marker is set ONLY on this leg's re-exec child: the
                 // body must never run there — the spawn was supposed to
-                // FAIL. The unprivileged direct branch (the CI runner)
-                // has no parent classification to prove: it just reports.
+                // FAIL.
                 assert!(
                     std::env::var_os(NONROOT_MARKER).is_none(),
                     "G-914: the body ran although the re-exec spawn was poisoned — a green \
                      child of a spawn that must fail"
                 );
-                eprintln!(
-                    "G-914 prove: the unprivileged branch runs the body directly — nothing to \
-                     prove here"
-                );
-            });
+            })
         });
-        assert!(
-            outcome.is_ok(),
-            "G-914: a spawn failure (missing setpriv) must be a PRINTED environment skip, never \
-             a red: {}",
-            panic_text(&outcome.unwrap_err())
-        );
+        // G-933: a RED is never acceptable on this path (the spawn
+        // failure must be a skip, never the chmod-order red), and the
+        // skip is now a VALUE the leg asserts on: the reason must NAME
+        // the error and the setpriv path.
+        let outcome = outcome
+            .expect("G-914: a spawn failure (missing setpriv) must be a PRINTED environment skip, never a red");
+        match outcome {
+            NonrootOutcome::Skipped(reason) => {
+                assert!(
+                    reason.contains("could not be spawned")
+                        && reason.contains("/nonexistent/rig2c/setpriv"),
+                    "G-914: the skip must NAME the error and the setpriv path — got: {reason}"
+                );
+            }
+            NonrootOutcome::Ran => panic!(
+                "G-914: the body RAN although the re-exec spawn was poisoned — the spawn was \
+                 supposed to FAIL"
+            ),
+        }
     }
 
     /// G-914 PROVE — a red child's diagnosis, leaks and sweep: the child
@@ -7156,7 +7265,15 @@ mod rig2_unit_tests {
     /// — the G-823 ambient-race class).
     fn g914_forced_child_panic() {
         let tag = std::env::var("T9_RIG2C_G914_TAG").unwrap_or_else(|_| "g914p-unparented".into());
-        let _sb = sandbox(&tag, 0);
+        let sb = sandbox(&tag, 0);
+        // (c) rig2d: the root's exact name is PRINTED before the panic —
+        // the parent's red quotes the child's stdout (--nocapture), so
+        // the name the forced panic quotes lets the parent assert the
+        // root EXISTED (and carried THIS copy's tag) BEFORE the leak
+        // check: the old fallback `g914p-unparented` (a tag knob that
+        // never reached the child) named a root outside BOTH of the
+        // parent's filters, and nothing asserted the root existed.
+        println!("G-914 CHILD ROOT: {}", sb.root.display());
         panic!(
             "G-914 FORCED CHILD PANIC: the parent's red must quote THIS line, never the \
              hard-coded chmod diagnosis"
@@ -7177,9 +7294,9 @@ mod rig2_unit_tests {
         }
         if unsafe { libc::getuid() } != 0 {
             eprintln!(
-                "G-914 prove (child failure): the parent classification only exists in the \
-                 root re-exec branch — this process is unprivileged (the CI runner shape); \
-                 skipped"
+                "G-914 PROVE SKIP (unprivileged runner shape — nothing can be proven: the \
+                 parent classification only exists in the root re-exec branch; G-928 \
+                 census: printed skip)"
             );
             return;
         }
@@ -7227,8 +7344,22 @@ mod rig2_unit_tests {
                 g914_forced_child_panic,
             )
         });
-        let text =
-            panic_text(&outcome.expect_err("G-914: the forced child panic must redden the parent"));
+        // G-933: a skipped child (never reached libtest — the
+        // /bin/false shape) used to reach the expect_err below and
+        // redden with the vacuous cause ("the forced child panic must
+        // redden the parent"). The skip is now a VALUE: the leg REDS
+        // naming the reason.
+        let text = match outcome {
+            Err(error) => panic_text(&error),
+            Ok(NonrootOutcome::Skipped(reason)) => panic!(
+                "G-933: the prove never ran — the re-exec child never reached libtest: \
+                 {reason}"
+            ),
+            Ok(NonrootOutcome::Ran) => panic!(
+                "G-914: the child RAN AND PASSED although its body must panic — the forced \
+                 panic did not fly"
+            ),
+        };
         assert!(
             text.contains("G-914 FORCED CHILD PANIC"),
             "G-914: the red must quote the child's panic — got: {text}"
@@ -7238,6 +7369,30 @@ mod rig2_unit_tests {
             "G-914: the hard-coded chmod-order diagnosis must be gone — got: {text}"
         );
         assert!(!home.exists(), "G-914: the HOME fixture survived the red: {}", home.display());
+        // (c) rig2d: the child's root EXISTED — the name the forced
+        // panic quotes (the `G-914 CHILD ROOT` needle the child printed
+        // before panicking) must carry THIS copy's tag shape BEFORE the
+        // leak check: the old fallback `g914p-unparented` (a tag knob
+        // that never reached the child) named a root outside BOTH
+        // filters, and nothing asserted the root existed — the leak
+        // check below passed vacuously.
+        let child_root = text
+            .lines()
+            .find_map(|line| line.split_once("G-914 CHILD ROOT: ").map(|(_, name)| name.trim()))
+            .unwrap_or_else(|| {
+                panic!(
+                    "G-914: the child's red never quoted its sandbox root (the G-914 CHILD \
+                     ROOT needle is gone) — got: {text}"
+                )
+            });
+        let child_root_name = child_root.rsplit('/').next().unwrap_or(child_root);
+        assert!(
+            owns_tag(child_root_name),
+            "G-914: the child's quoted root {child_root} does not carry THIS copy's tag \
+             shape t9w1-<digits>-g914p{pid}000 — the tag knob never reached the child (the \
+             fallback g914p-unparented names a root outside both filters and no leak check \
+             would see it): {text}"
+        );
         // The red child's sandbox root (`t9w1-<child-pid>-g914p<parent-
         // pid>000`): THIS copy's tag shape alone — nothing may carry it
         // after the red (a nobody-owned root no parent sweep used to
@@ -7349,20 +7504,27 @@ mod rig2_unit_tests {
             // anything is removed — this knob names a path the leg
             // `remove_tree`s under as the CURRENT uid, and nextest
             // passes the environment through, so an inherited value
-            // must never reach `remove_tree` unchecked: the value must
-            // be `/tmp/opencode/t9-rig2c-g918-<digits>` EXACTLY (prefix
-            // + a numeric component, nothing after it); anything else
-            // is a panic naming the value, and the leg never removes
-            // anything (the tree path is DERIVED from the validated
-            // root, never taken from the env).
+            // must never reach `remove_tree` unchecked.
+            // (b) rig2d, G-914 REOPENED (audit A2): SHAPE alone is not
+            // enough — any process passed the shape check (as root,
+            // `remove_tree` on an inherited value SUCCEEDED and the red
+            // that followed blamed uid 65534, with the named tree
+            // gone). The branch is the re-exec CHILD's: the MARKER, the
+            // UID and the PLANTER'S PID (the digit tail names the
+            // planter — OUR parent) must all agree, else the value is
+            // REFUSED, named, untouched (the
+            // `g918_inherited_knob_value_is_refused_as_root` leg).
             let raw = root.to_string_lossy().into_owned();
             let prefix = "/tmp/opencode/t9-rig2c-g918-";
+            let marker_ok = std::env::var_os(NONROOT_MARKER).is_some();
+            let uid = unsafe { libc::getuid() };
+            let ppid = unsafe { libc::getppid() };
             assert!(
-                raw.starts_with(prefix)
-                    && raw.len() > prefix.len()
-                    && raw[prefix.len()..].bytes().all(|byte| byte.is_ascii_digit()),
-                "G-918/F3: T9_RIG2C_G918_TREE must be {prefix}<digits> exactly — refusing to \
-                 touch the inherited value {raw:?}"
+                marker_ok && uid == 65534 && raw == format!("{prefix}{ppid}"),
+                "G-918/F3b: T9_RIG2C_G918_TREE {raw:?} reached a process that is not the \
+                 planter's re-exec child (marker set: {marker_ok}, uid {uid} (want 65534), \
+                 planter pid from getppid: {ppid}) — REFUSING to touch the inherited value; \
+                 the tree it names is left intact"
             );
             let tree = Path::new(&raw).join("tree");
             let locked = tree.join("inner/locked");
@@ -7379,8 +7541,8 @@ mod rig2_unit_tests {
         }
         if unsafe { libc::getuid() } != 0 {
             eprintln!(
-                "G-918 prove: the planted root-owned child needs a root planter — this process \
-                 is unprivileged; skipped"
+                "G-918 PROVE SKIP (unprivileged runner shape — nothing can be proven: the \
+                 planted root-owned child needs a root planter; G-928 census: printed skip)"
             );
             return;
         }
@@ -7408,13 +7570,24 @@ mod rig2_unit_tests {
         let outcome = std::panic::catch_unwind(|| {
             nonroot_body_or_reexec("g918_planted_unremovable_child_is_named", || {
                 unreachable!("the child takes the env-var branch at the top of this test")
-            });
+            })
         });
-        assert!(
-            outcome.is_ok(),
-            "G-918: the child's chained-error assertion failed: {}",
-            panic_text(&outcome.unwrap_err())
-        );
+        // G-933: the parent asserted only `is_ok()` — a skipped child
+        // (never reached libtest — the /bin/false shape) was a vacuous
+        // green. The skip is now a VALUE: the leg REDS naming the
+        // reason; `Ran` is the child's own chained-error assertion
+        // having actually run.
+        match outcome {
+            Err(error) => panic!(
+                "G-918: the child's chained-error assertion failed: {}",
+                panic_text(&error)
+            ),
+            Ok(NonrootOutcome::Skipped(reason)) => panic!(
+                "G-933: the prove never ran — the re-exec child never reached libtest: \
+                 {reason}"
+            ),
+            Ok(NonrootOutcome::Ran) => {}
+        }
     }
 
     /// G-914 PROVE (rig2d, the REOPENED addendum's PROVE FIRST) — the
@@ -7427,45 +7600,80 @@ mod rig2_unit_tests {
     /// the harness's exact argv (and 9 with `--pdeathsig keep` added).
     /// This leg's re-exec child reads the signal back and prints it:
     /// 0 today (RED), SIGKILL after the fix.
+    /// G-914 PROVE (rig2d, the REOPENED addendum's PROVE FIRST) — the
+    /// parent-death signal, read back IN THE CHILD of the re-exec chain.
+    /// The closure's parent-death sentence is false on the only path
+    /// where the re-exec runs: `arm_pdeathsig` arms the SETPRIV command
+    /// (the `prctl` runs in the forked child before `execve(setpriv)`),
+    /// and setpriv's credential change CLEARS it — the controller's
+    /// probe read `PR_GET_PDEATHSIG` back as 0 through the harness's
+    /// exact argv (and 9 with `--pdeathsig keep` added).
+    ///
+    /// The leg's child is a READER exec'd through the same chain
+    /// (`arm_pdeathsig` + the harness's setpriv cred flags), not a
+    /// libtest run: PDEATHSIG is PER-THREAD and libtest runs every test
+    /// body on a spawned worker thread, where the signal reads 0 — only
+    /// a MAIN-thread reader can observe what the chain armed (the
+    /// re-exec child's main thread carries it; SIGKILL delivered there
+    /// takes the whole process down). The reader is `python3` (the
+    /// harness's own hard dependency — the replay gateway), reachable
+    /// and traversable by uid 65534.
     #[test]
     fn g914_pdeathsig_survives_the_setpriv_reexec() {
-        nonroot_body_or_reexec("g914_pdeathsig_survives_the_setpriv_reexec", || {
-            if std::env::var_os(NONROOT_MARKER).is_none() {
-                // The runner shape (this process already is unprivileged
-                // and NEXTEST — not the re-exec — spawned it): the signal
-                // was never armed in this process; nothing can be proven
-                // here. The re-exec child carries the marker and takes the
-                // probe below.
-                eprintln!(
-                    "G-914 PROVE SKIP (unprivileged runner shape — nothing can be \
-                     proven: the pdeathsig probe needs the root re-exec branch; G-928 \
-                     census: printed skip)"
-                );
-                return;
-            }
-            // IN THE RE-EXEC CHILD (uid 65534, spawned through the
-            // harness's exact setpriv argv): read the armed signal back.
-            // The parent armed PR_SET_PDEATHSIG before execve(setpriv);
-            // only `--pdeathsig keep` on the argv carries it across the
-            // credential change.
-            let mut sig: libc::c_int = 0;
-            let rc = unsafe {
-                libc::prctl(
-                    libc::PR_GET_PDEATHSIG,
-                    &mut sig as *mut libc::c_int as libc::c_ulong,
-                    0,
-                    0,
-                    0,
-                )
-            };
-            assert!(
-                rc == 0 && sig == libc::SIGKILL,
-                "G-914: PR_GET_PDEATHSIG read back in the re-exec child must be SIGKILL \
-                 (9) — got rc {rc}, sig {sig}: setpriv's credential change \
-                 (--reuid/--regid/--clear-groups) clears the armed signal unless the \
-                 argv carries --pdeathsig keep"
+        if unsafe { libc::getuid() } != 0 {
+            eprintln!(
+                "G-914 PROVE SKIP (unprivileged runner shape — nothing can be proven: the \
+                 pdeathsig probe needs the root re-exec branch (only root can setuid to \
+                 65534); G-928 census: printed skip)"
             );
-        });
+            return;
+        }
+        let home = Path::new("/tmp/opencode").join(format!("t9-rig2b-home-{}", std::process::id()));
+        std::fs::create_dir_all(&home).expect("G-914 probe: the reader HOME fixture dir");
+        let _home_sweep = Sweep(home.clone());
+        // The reader prints the armed signal back ON ITS MAIN THREAD
+        // (the controller's probe's READER, verbatim).
+        let reader = "import ctypes, os\n\
+                      v = ctypes.c_int(-1)\n\
+                      r = ctypes.CDLL(None).prctl(2, ctypes.byref(v), 0, 0, 0)\n\
+                      print('PR_GET_PDEATHSIG rc=%d value=%d uid=%d' % (r, v.value, \
+                      os.getuid()))\n";
+        let mut cmd = std::process::Command::new(setpriv_path());
+        cmd.arg("--reuid=65534")
+            .arg("--regid=65534")
+            .arg("--clear-groups")
+            .arg("python3")
+            .arg("-c")
+            .arg(reader)
+            .env("HOME", &home)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        arm_pdeathsig(&mut cmd);
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => panic!(
+                "G-933: the prove never ran — the probe chain could not be spawned ({error}; \
+                 setpriv path {})",
+                setpriv_path()
+            ),
+        };
+        let (status, stdout, stderr) = nonroot_wait_child(child, "g914-pdeathsig-probe");
+        eprintln!(
+            "G-914 probe reader: status {status:?}\n--- reader stdout ---\n{stdout}\
+             \n--- reader stderr ---\n{stderr}"
+        );
+        assert!(
+            stdout.contains("PR_GET_PDEATHSIG rc=0") && stdout.contains("uid=65534"),
+            "G-933: the prove never ran — the reader never printed (status {status:?})\
+             \n--- reader stdout ---\n{stdout}\n--- reader stderr ---\n{stderr}"
+        );
+        assert!(
+            stdout.contains("value=9"),
+            "G-914: PR_GET_PDEATHSIG read back in the re-exec chain's child must be SIGKILL \
+             (9) — setpriv's credential change (--reuid/--regid/--clear-groups) clears the \
+             armed signal unless the argv carries --pdeathsig keep\
+             \n--- reader stdout ---\n{stdout}\n--- reader stderr ---\n{stderr}"
+        );
     }
 
     /// G-918 PROVE (rig2d, G-914 REOPENED, audit A2) — the knob is
